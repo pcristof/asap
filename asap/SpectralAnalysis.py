@@ -5055,6 +5055,7 @@ class SpectralAnalysis:
                         'str:lnlike_mode',
                         'cst:lnlike_max', 
                         'cst:chi2_min', 
+                        'cst:chi2_min_res', 
                         'int:nb_points',
                         'cst:norm_factor',
                         'cst:bic',
@@ -5128,8 +5129,10 @@ class SpectralAnalysis:
                 elif _var=='mag_average': 
                     resdict['mag_average']=avfield
                     resdict['e_mag_average']=eavfield
-                elif _var=='chi2_min': 
-                    resdict['chi2_min']=minchi2
+                elif _var=='chi2_min': ## chi2 before rescale
+                    resdict['chi2_min']=minchi2 * self.normFactor
+                elif _var=='chi2_min_res': ## chi2 with rescaled error bars 
+                    resdict['chi2_min_res']=minchi2
                 elif _var=='nb_points': resdict['nb_points']=nbPointsFitted
                 elif _var=='norm_factor': resdict['norm_factor']=self.normFactor
                 elif _var=='mag_components': 
