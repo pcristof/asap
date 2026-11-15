@@ -166,37 +166,57 @@ def filter_lines(spectrum, models):
     
     return mask
 
-def adjust_errors_from_file(filename):
-    '''Function returning the adjusted errors given an input fit-data.fits file.'''
-    hdu = fits.open(filename)
-    wvl = hdu['WVL'].data
-    flx = hdu['FLUX'].data
-    err = hdu['ERROR'].data
-    flx_fit = hdu['FLUXFIT'].data
-    fit = hdu['FIT'].data
-    idxtofit = tuple(hdu['IDXTOFIT'].data)
-    hdu.close()
+# def adjust_errors_from_file(filename):
+#     '''Function returning the adjusted errors given an input fit-data.fits file.'''
+#     hdu = fits.open(filename)
+#     wvl = hdu['WVL'].data
+#     flx = hdu['FLUX'].data
+#     err = hdu['ERROR'].data
+#     flx_fit = hdu['FLUXFIT'].data
+#     fit = hdu['FIT'].data
+#     idxtofit = tuple(hdu['IDXTOFIT'].data)
+#     hdu.close()
 
-    newerrors = np.copy(err[idxtofit])
-    res = flx_fit[idxtofit] - fit[idxtofit]
+#     newerrors = np.copy(err[idxtofit])
+#     res = flx_fit[idxtofit] - fit[idxtofit]
 
-    chi2 = np.sum((res/err[idxtofit])**2) ## Not normalized in any way, so very high chi2
+#     chi2 = np.sum((res/err[idxtofit])**2) ## Not normalized in any way, so very high chi2
 
-    ## Weight the errors
-    newerrors = err[idxtofit] + np.sqrt(1+(res/err[idxtofit])**2)
-    chi2 = np.sum((res/newerrors)**2)
-    ## Ensure the reduced chi2 is one (scale the weighted error bars)
-    factor = chi2/len(newerrors)
-    newerrors = newerrors  * np.sqrt(factor)
+#     ## Weight the errors
+#     newerrors = err[idxtofit] + np.sqrt(1+(res/err[idxtofit])**2)
+#     chi2 = np.sum((res/newerrors)**2)
+#     ## Ensure the reduced chi2 is one (scale the weighted error bars)
+#     factor = chi2/len(newerrors)
+#     newerrors = newerrors  * np.sqrt(factor)
 
-    chi2 = np.sum((res/newerrors)**2)
+#     chi2 = np.sum((res/newerrors)**2)
 
-    # std = np.std(flx_fit[idxtofit] - fit[idxtofit])
-    # med = np.median(flx_fit[idxtofit] - fit[idxtofit])
-    # idxout = (res > (med+2*std)) | (res < (med-2*std))
-    # newerrors[idxtofit][idxout] = np.nan
+#     # std = np.std(flx_fit[idxtofit] - fit[idxtofit])
+#     # med = np.median(flx_fit[idxtofit] - fit[idxtofit])
+#     # idxout = (res > (med+2*std)) | (res < (med-2*std))
+#     # newerrors[idxtofit][idxout] = np.nan
 
-    return newerrors
+#     return newerrors
+
+from scipy.optimize import brentq
+
+def adjust_errors_from_file(filename, p=0):
+    '''Add the systematic part of the best-fit residuals in quadrature,
+    scaled so that the reduced chi2 at the previous best fit is 1.'''
+    with fits.open(filename) as hdu:
+        err = hdu['ERROR'].data*float(hdu[0].header['NORMFAC'])
+        res = hdu['FLUXFIT'].data - hdu['FIT'].data
+        idx = tuple(hdu['IDXTOFIT'].data)
+    r2, sig2 = res[idx]**2, err[idx]**2
+    sys2 = np.clip(r2 - sig2, 0, None)
+    target = len(r2) - p
+
+    chi2 = lambda k: np.sum(r2 / (sig2 + k * sys2))
+    if chi2(0) <= target:            # already consistent with the noise
+        k = 0.0
+    else:
+        k = brentq(lambda k: chi2(k) - target, 0.0, 1e6)
+    return np.sqrt(sig2 + k * sys2), idx
 
 class SpectralAnalysis:
     '''SpectralAnalysis class to perform MCMC analysis of a SPIRou spectrum.
@@ -1383,15 +1403,16 @@ class SpectralAnalysis:
                                                 wvl, template, self._T, 
                                                 return_ccf=True)
             ## Save the CCF to an outout h5 file:
-            with h5py.File(self.opath+'run_data.h5', 'a') as f:
-                dataset_name = 'guess_vrad_ccf_step1'
-                if dataset_name not in f:
-                    f.create_dataset(dataset_name, 
-                                     data=np.array([_rvs1, _profile1]))
-                dataset_name = 'guess_vrad_ccf_step2'
-                if dataset_name not in f:
-                    f.create_dataset(dataset_name, 
-                                     data=np.array([_rvs, _profile]))
+            if os.path.isdir(self.opath):
+                with h5py.File(self.opath+'run_data.h5', 'a') as f:
+                    dataset_name = 'guess_vrad_ccf_step1'
+                    if dataset_name not in f:
+                        f.create_dataset(dataset_name, 
+                                        data=np.array([_rvs1, _profile1]))
+                    dataset_name = 'guess_vrad_ccf_step2'
+                    if dataset_name not in f:
+                        f.create_dataset(dataset_name, 
+                                        data=np.array([_rvs, _profile]))
             print(f'Guessed RV: {radvel}')
         else:
             radvel = self.guessed_rv
@@ -1495,7 +1516,8 @@ class SpectralAnalysis:
             print('Continuing with no error adjustment')
             print('-----------------------')
         else:
-            self.obs_err[self.IDXTOFIT] = adjust_errors_from_file(thefile)
+            e, idx = adjust_errors_from_file(thefile)
+            self.obs_err[idx] = e
             self.errorsAdj = True
             self.normFactor = 1 ## Set the normalization factor to 1
             self.renorm = False ## Do not renormalize the error bars because already done.
@@ -3637,6 +3659,27 @@ class SpectralAnalysis:
             gg.write("{} {}\n".format(star, val))
         gg.close()
 
+    def jackknife_inflation(self, chain, lnl, burn, tau):
+        '''New function perform a JACK KNIFE to determine inflation
+        coefficients for each error bar.
+        This method tries to drop one of each region, and estimates how
+        much this influences the results.'''
+        th = chain[burn::tau].reshape(-1, chain.shape[-1])
+        L = lnl[burn::tau].reshape(-1, lnl.shape[-1]).astype(float)
+        L = L[:, np.any(L != 0, axis=0)]
+        if self.fitFields and len(self.bs) > 1:
+            K = len(self.bs) - 1
+            B = th[:, :K] @ self.bs[1:]
+            th = np.c_[1 - th[:, :K].sum(axis=1), th, B]   # a0 first, <B> last
+        n = L.shape[1]
+        loo = np.empty((n, th.shape[1]))
+        for r in range(n):
+            logw = -L[:, r]
+            w = np.exp(logw - logw.max()); w /= w.sum()
+            loo[r] = w @ th
+        sig_jack = np.sqrt((n - 1) / n * np.sum((loo - loo.mean(0))**2, axis=0))
+        return sig_jack / th.std(axis=0)
+
     def lnlike(self, par=None, lnlike_mode=None):
         '''This function returns should return 
         something that looks like a chi2.
@@ -3817,8 +3860,8 @@ class SpectralAnalysis:
             term1 = gammaln((_student_nu + 1) / 2) - gammaln(_student_nu / 2)
             term2 = -0.5 * (np.log(_student_nu * np.pi * s2))
             term3 = -((_student_nu + 1) / 2) * np.log(1 + r2 / (_student_nu * s2))
-            outval = np.sum(term1 + term2 + term3)
-            
+            lnl_pix = term1 + term2 + term3
+            outval = np.sum(lnl_pix)
         else:
             _res = _resup/_resdown
 
@@ -3830,8 +3873,14 @@ class SpectralAnalysis:
             # outval = -0.5*np.sum(_res) - (n/2)*np.log(np.sum(myerr**2)) - (n/2)*np.log(2*np.pi)
             
             ## Did I mess up the likelihood?
-            outval = -0.5*np.sum(_res) - 0.5*np.sum(np.log(2*np.pi*myerr**2)) #- (n/2)*np.log(2*np.pi)
-        
+
+            lnl_pix = -0.5*_res - 0.5*np.log(2*np.pi*myerr**2)
+            outval = np.sum(lnl_pix)
+            # outval = -0.5*np.sum(_res) - 0.5*np.sum(np.log(2*np.pi*myerr**2)) #- (n/2)*np.log(2*np.pi)
+
+        ## Saving the ln likelihood for jacknife post-process
+        self._lnl_reg = np.bincount(self.IDXTOFIT[0], weights=lnl_pix,
+                                    minlength=len(self.obs_flux))
         return outval
 
     def gaussian(self, x, sigma=0.5, mu=0.):
@@ -4325,6 +4374,14 @@ class SpectralAnalysis:
                     raw_to_save[:, :, :len(self.bs)-1] = np.exp(
                         raw_to_save[:, :, :len(self.bs)-1])
                 np.save(self.opath+"samples", raw_to_save)
+                ## Compute the jackknife inflation coefficients
+                self.jack_inflation = None
+                if getattr(self, 'lnl_regions', None) is not None:
+                    tau = np.max(sr.metadata.get('tau', [1]))
+                    tau = int(np.ceil(tau)) if np.isfinite(tau) else 1
+                    burn = sr.metadata.get('burn', len(raw_to_save) // 2)
+                    self.jack_inflation = self.jackknife_inflation(
+                        raw_to_save, self.lnl_regions, burn, tau)
             else:
                 np.save(self.opath+"samples", ssamples)
             np.save(self.opath+"weights", ssamples)  # Legacy: duplicate of flat samples
@@ -5110,6 +5167,18 @@ class SpectralAnalysis:
                         'str:input_errType',
                         'sep:#',
                         ]
+
+        jack = getattr(self, 'jack_inflation', None)
+        fitted = list(self.PARAMS_FIT)
+        if self.fitFields and len(self.bs) > 1:
+            fitted.append('mag_average')
+        jackdict = dict(zip(fitted, jack)) if jack is not None else {}
+        allnames = list(self.AVAILABLE_PARAMS) + ['mag_average']
+        pos = resfile_keys.index('cst:bic') + 1
+        resfile_keys[pos:pos] = [f'cst:{n}_jack' for n in allnames]
+        for n in allnames:
+            resdict[f'{n}_jack'] = jackdict.get(n, 1.0)
+        
         ## This is a temporary fix, not ideal, and should be changed in the
         ## future
         corresponding_keys = {'afe': 'alpha'}

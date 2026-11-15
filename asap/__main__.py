@@ -440,6 +440,8 @@ print('Done loading grid')
 
 ## This is debugging
 # SA.adjust_errors() ## This will adjust the error bars based on the results file
+# print(f"ADJUSTING ERRORS: {SA.errorsAdj}")
+# SA.renorm = False
 
 ## Create a mask to avoid pixels know to contain systematics.
 # SA.exclude_pixels()
@@ -684,6 +686,14 @@ def lnprob(par):
     if not np.isfinite(like):
         return -1e100 if sampler_type in ("dynesty", "ultranest") else -np.inf
     return lp + like
+
+nreg = len(SA.obs_flux)
+def lnprob_blob(par):
+    val = lnprob(par)
+    if np.isfinite(val):
+        return val, SA._lnl_reg.copy()
+    return val, np.full(nreg, -np.inf)
+
 #
 ndim = SA.ndim ## To avoid class call in MCMC
 
@@ -850,7 +860,7 @@ elif use_pool:
         else:
             print("Launching emcee in Parallel")
             sampler = emcee.EnsembleSampler(
-                nwalkers, ndim, lnprob,
+                nwalkers, ndim, lnprob_blob,
                 pool=pool, backend=backend,
             )
 
@@ -917,6 +927,7 @@ elif sampler_type == "dynesty":
 else:
     sampler_result = extract_emcee(sampler, burn_frac=0.5)
     np.save(opath + 'tau.npy', sampler_result.metadata['tau'])
+    np.save(opath + 'lnl_regions.npy', sampler.get_blobs().astype(np.float32))
 
 np.save(opath + 'log_prob_walkers_noflat.npy', sampler_result.log_likelihood)
 
@@ -947,6 +958,8 @@ print("{0} CPUs USED".format(ncores))
 
 SA.sampler_result = sampler_result
 # SA.plotfit = plotfit
+if sampler_type == "emcee":
+    SA.lnl_regions = sampler.get_blobs()
 SA.save_results()
 
 if SA.return_warning_nanlikelidhood:
