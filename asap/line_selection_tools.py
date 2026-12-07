@@ -401,12 +401,14 @@ def make_regions_2d_orders(wvl, flux, bounds, mask, orders, length=400):
     if np.any(np.diff(firstwaves)<0):
         raise Exception('make_regions_2d_orders: The orders are not increasing in wavelength.')
 
-    ## Update the maximum length based on maximum length of input regions:
+    ## Update the maximum length based on the merged regions built in each order
     nlength = length
-    for _bounds in bounds:
-        for order in range(len(wvl)):
-            cond = np.where((wvl[order]>_bounds[0]) & (wvl[order]<_bounds[1]))[0]
-            nbbins = len(wvl[order][cond])
+    for order in range(len(wvl)):
+        idx = orders==order
+        if np.sum(idx)==0:
+            continue
+        for lb, hb in merge(increase_width(bounds[idx], 0.05)):
+            nbbins = int(np.sum((wvl[order]>lb) & (wvl[order]<hb)))
             if nbbins>nlength:
                 nlength = int(nbbins+0.20*nbbins)
     if nlength!=length:
