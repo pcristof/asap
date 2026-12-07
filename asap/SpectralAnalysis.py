@@ -1585,23 +1585,30 @@ class SpectralAnalysis:
         ## I add implementation for broadening the regions that were given in the file
         ## using the given broadening of the spectral line (vsini and vmac)
         ## The goal is to increase the regions for stars with lager broadening
-        new_bounds = []
-        broad_value = np.sqrt(self.vsini**2+self.vmac**2) ## The additional overal broadening
-        for bound in bounds:
-            # width_wave = bound[1]-bound[0]
-            # middle_wave = bound[0] + width_wave/2
-            # width_vel = width_wave / middle_wave * 3*1e5 ## km/s
-            ## Assuming this width was obtained for a ~5 km/s instrumental width
-            ini_vel = 5 ## Assuming this width was obtained for a ~5 km/s instrumental width
-            percent_increase = broad_value / ini_vel ## How much broader the region should be
-            _new_bound = np.copy(bound)
-            if percent_increase>1: ## For now I only enlarge the regions, never shriken them
-                ini_width = bound[1]-bound[0]
-                new_width = ini_width*percent_increase ## The new width of the region
-                pad = (new_width - ini_width) / 2
-                _new_bound[1] = bound[1]+pad
-                _new_bound[0] = bound[0]-pad
-            new_bounds.append(_new_bound)
+        # new_bounds = []
+        # broad_value = np.sqrt(self.vsini**2+self.vmac**2) ## The additional overal broadening
+        # for bound in bounds:
+        #     # width_wave = bound[1]-bound[0]
+        #     # middle_wave = bound[0] + width_wave/2
+        #     # width_vel = width_wave / middle_wave * 3*1e5 ## km/s
+        #     ## Assuming this width was obtained for a ~5 km/s instrumental width
+        #     ini_vel = 5 ## Assuming this width was obtained for a ~5 km/s instrumental width
+        #     percent_increase = broad_value / ini_vel ## How much broader the region should be
+        #     _new_bound = np.copy(bound)
+        #     if percent_increase>1: ## For now I only enlarge the regions, never shriken them
+        #         ini_width = bound[1]-bound[0]
+        #         new_width = ini_width*percent_increase ## The new width of the region
+        #         pad = (new_width - ini_width) / 2
+        #         _new_bound[1] = bound[1]+pad
+        #         _new_bound[0] = bound[0]-pad
+        #     new_bounds.append(_new_bound)
+
+        ## Widen each region by the extra broadening, additively in velocity
+        ## (same margin on both sides, independent of the region's width)
+        v_ref = 5.                                       # km/s, broadening the region list was built for
+        dv = max(0., self.vsini + 2 * self.vmac - v_ref)  # rotation edge + macroturbulence tails
+        mid = bounds.mean(axis=-1, keepdims=True)
+        bounds = bounds + np.array([-1., 1.]) * mid * dv / 299792.458
 
         # for bound in bounds:
         #    wvllen = bound[-1]-bound[0]
@@ -1615,8 +1622,8 @@ class SpectralAnalysis:
         windowlength = round(400 * 0.165 / refpoint) ## We found that 400 windows work well for SPIRou data (sampled at about 0.165 nm at the end of the domain)
 
         ## Increase the window length based on the estimated vsini
-        if self.vsini>10:
-            windowlength = 200
+        # if self.vsini>10:
+        windowlength = 200
 
         ## If we have a large shift we should review the orders selection to 
         ## identify the best region.
