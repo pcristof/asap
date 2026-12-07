@@ -17,7 +17,9 @@ Non-interactive (no window): filter the list by chi2 and save it
     python -m asap.linelist_editor line_list.txt --fit results_dir/ --chi2-max 25 \\
             --out filtered_list.txt [--tell]
 Regions whose chi2 is ABOVE --chi2-max (BELOW --chi2-min) are commented out, not
-removed, exactly as with the slider and 'w' in the window.
+removed, exactly as with the slider and 'w' in the window. --q-max PCT does the same
+with the fractional misfit q (below); --z-max Z does the same with the leave-one-line-out influence
+of linefit_shared. They can be combined with --chi2-max (either criterion flags the region).
 
 Keys (cursor must be over the plot):
     a          add: press at the left edge, press again at the right edge
@@ -40,10 +42,18 @@ Keys (cursor must be over the plot):
     i          show / hide the VALD line identification (with --fit)
     up / down  raise / lower the minimum VALD line depth (shift: 5 times faster)
     x          apply / ignore the species exclusion of --vald-exclude
+    v  /  V    widen / narrow ALL regions by one velocity step on each side (--vstep, 1 km/s)
+    r  /  R    shift ALL regions right (red) / left (blue) by one velocity step
     0          back to automatic y range (it is automatic until you use + _ > <)
     scroll     zoom in x around the cursor      (toolbar zoom/pan also work)
     Esc        cancel the pending action
     ?          print this help
+
+Velocity edits: v/V widen/narrow every region by --vstep (km/s) on each side, to
+allow for rotation, and r/R shift the whole list right/left by --vstep; 'w' writes the
+result. Without a window: --shift-rv KMS and/or --widen-rv KMS (applied in this order)
+write the new list to --out, alone or together with the cuts below. The shift uses the
+relativistic Doppler factor; a widening moves lo to lo/D and hi to hi*D.
 
 Fit quality (with --fit): every region that can be matched to a fit window shows
 its reduced chi2 in a coloured badge (green near 1, red high). The slider and the
@@ -54,6 +64,23 @@ removed. chi2 comes from the fit run (linefit_shared / linefit: reduced chi2 of 
 MAP; original ASAP: mean squared residual of the fitted pixels inside each region, errors without
 the normFactor, and WITHOUT the pixels flagged by --tell). Moved regions keep the
 chi2 of the fit window they came from (linefit outputs).
+
+Fractional misfit q (original ASAP output): the badge also shows
+    q = sqrt(max(0, <res^2> - <sigma^2>)) / depth
+over the fitted pixels of the region (without the --tell pixels), depth being
+1 - min(best fit) in the region: the excess rms residual as a fraction of the line
+depth ("this line is misfit by 3% of its depth"). It does not depend on the number
+of pixels, the error scaling or the noise level. A second slider sets its
+threshold; regions with q ABOVE it are flagged (red, commented out on save) in
+addition to the chi2 ones, in the 'above' mode of the button. Regions whose model
+has no line (depth < 0.001) get no q.
+
+Influence z (asap.linefit_shared run with --influence, the default): the badge shows
+`z`, how far the solution moves when that line is left out, in units of what an
+average line would move it, for the worst of Bmean and the fitted broadening, and
+whatever the direction of the shift (shared_influence.npz). A third slider flags
+regions with z ABOVE it, in the 'above' mode. Remove the worst line first and refit:
+a very bad line drags the consensus and makes the good ones look discrepant too.
 
 VALD identification (with --fit): lines of the VALD lists in asap/support_data
 are drawn as ticks (taller = deeper) with their species and wavelength. The
@@ -100,6 +127,13 @@ import argparse
 import numpy as np
 
 _C_KMS = 299792.458
+# q = excess rms residual / line depth (a fraction of the depth, shown in %). Set to
+# False for the absolute excess rms residual (flux units; --q-max is then in flux units).
+Q_RELATIVE = True
+
+
+def qfmt(q):
+    return "%.1f%%" % (100 * q) if Q_RELATIVE else "%.4f" % q
 HELP = __doc__.split("Keys (cursor must be over the plot):")[1].split("Region numbers")[0]
 
 
@@ -109,18 +143,20 @@ HELP = __doc__.split("Keys (cursor must be over the plot):")[1].split("Region nu
 class Region:
     """One line of the list. c, lo, hi in nm. raw: the original text (None
     once modified, or for new regions)."""
-    __slots__ = ("c", "lo", "hi", "extra", "raw", "chi2", "flag")
+    __slots__ = ("c", "lo", "hi", "extra", "raw", "chi2", "flag", "q", "z")
 
-    def __init__(self, c, lo, hi, extra=(), raw=None, chi2=None, flag=False):
+    def __init__(self, c, lo, hi, extra=(), raw=None, chi2=None, flag=False, q=None, z=None):
         self.c, self.lo, self.hi = float(c), float(lo), float(hi)
         self.extra = list(extra)
         self.raw = raw
         self.chi2 = chi2        # reduced chi2 of the fit window it sits in (or None)
-        self.flag = flag        # flagged by the chi2 threshold -> commented out on save
+        self.flag = flag        # flagged by the chi2 / q threshold -> commented out on save
+        self.z = z              # leave-one-line-out influence score (linefit_shared), or None
+        self.q = q              # fractional misfit (excess rms residual / line depth), or None
 
     def copy(self):
         return Region(self.c, self.lo, self.hi, self.extra, self.raw,
-                      self.chi2, self.flag)
+                      self.chi2, self.flag, self.q, self.z)
 
 
 class LineList:
@@ -217,6 +253,34 @@ class LineList:
         self.modified = True
         return True
 
+    def shift_all(self, v):
+        """Shift every region by the radial velocity v (km/s, > 0 = towards red /
+        longer wavelengths), centre included."""
+        d = doppler(v)
+        self.snapshot()
+        for r in self.regions:
+            r.lo, r.hi, r.c = r.lo * d, r.hi * d, r.c * d
+            r.raw = None
+        self.modified = True
+
+    def widen_all(self, dv):
+        """Move both edges of every region outward by the velocity dv (km/s); a
+        negative dv narrows them. A region that would vanish is left as it is
+        (its number is returned: how many were changed)."""
+        d = doppler(abs(dv))
+        self.snapshot()
+        n = 0
+        for r in self.regions:
+            lo, hi = (r.lo / d, r.hi * d) if dv > 0 else (r.lo * d, r.hi / d)
+            if hi > lo:
+                r.lo, r.hi = lo, hi
+                if not lo <= r.c <= hi:
+                    r.c = 0.5 * (lo + hi)
+                r.raw = None
+                n += 1
+        self.modified = True
+        return n
+
     # -- writing -------------------------------------------------------------
     def save(self, path=None, backup=True):
         path = path or self.path
@@ -243,8 +307,10 @@ class LineList:
                 out.append(" ".join(["%.5f" % (i.c / f), "%.5f" % (i.lo / f),
                                      "%.5f" % (i.hi / f)] + i.extra))
             if not isinstance(i, str) and i.flag:       # flagged: comment out, keep
-                out[-1] = "# %s   # flagged: chi2r=%.3f %s" % (
-                    out[-1], i.chi2, self.flag_note)
+                what = ([] if i.chi2 is None else ["chi2r=%.3f" % i.chi2]) + \
+                       ([] if i.q is None else ["q=" + qfmt(i.q)]) + \
+                       ([] if i.z is None else ["z=%.1f" % i.z])
+                out[-1] = "# %s   # flagged: %s %s" % (out[-1], " ".join(what), self.flag_note)
         with open(path, "w") as fh:
             fh.write("\n".join(out) + "\n")
         self.modified = False
@@ -337,7 +403,7 @@ def _chi2_from_rows(rows, iw0, ichi):
     return out
 
 
-def load_fit(path):
+def load_fit(path, deapply_normfactor=False):
     """Best fit of an ASAP run, from either
        - the original ASAP output folder  (fit-data.fits), or
        - asap.linefit_shared output       (shared_models.npz [+ zero_field_models.npz]), or
@@ -362,8 +428,16 @@ def load_fit(path):
         # per-line table of shared_results.txt: line wlo whi npts c0 ... chi2 redchi2
         chi = _chi2_from_rows(_table_rows(os.path.join(d, "shared_results.txt"), 12), 1, -1)
         used = _segments(m["wvl"], m["used"].astype(float)) if "used" in m.files else None
+        infl = None
+        f_inf = os.path.join(d, "shared_influence.npz")
+        if os.path.isfile(f_inf):                    # leave-one-line-out influence
+            q = np.load(f_inf)
+            lo, hi = q["wlo"], q["whi"]
+            if np.nanmax(hi) > 3000:                 # Angstrom -> nm
+                lo, hi = lo / 10.0, hi / 10.0
+            infl = [(a, b, c) for a, b, c in zip(lo, hi, q["score"])]
         return dict(kind="linefit_shared", data=data, fit=fit, zero=zero, chi2=chi,
-                    used=used, tdata=data, index=[int(i) for i in m["lines"]])
+                    used=used, tdata=data, index=[int(i) for i in m["lines"]], infl=infl)
     if os.path.isfile(f_line):
         m = np.load(f_line)
         # linefit_results.txt: line wlo whi npts chi2_map redchi2_map ...
@@ -382,7 +456,8 @@ def load_fit(path):
             try:       # chi2 on IDXTOFIT pixels; the saved ERROR already holds the normFactor, removed here
                 nf = float(h[0].header.get("NORMFAC", 1.0))
                 ffit, err = np.atleast_2d(h["FLUXFIT"].data), np.atleast_2d(h["ERROR"].data)
-                err = err #/ np.sqrt(nf)           # de-apply the normFactor: raw errors
+                if deapply_normfactor:            # the saved ERROR holds the normFactor: remove it
+                    err = err / np.sqrt(nf)
                 rows, cols = np.asarray(h["IDXTOFIT"].data)
                 wv = np.atleast_2d(np.asarray(w, float))
                 um = np.zeros(wv.shape)
@@ -391,14 +466,19 @@ def load_fit(path):
                 tdata = _segments(wv, ffit)
                 # squared normalised residual of every fitted pixel (nan elsewhere): the
                 # editor averages it over each region, so every region has its own chi2
-                r2 = np.full(wv.shape, np.nan)
+                # (also the squared residual, the squared error and the model, for the
+                # fractional misfit q)
+                res2, sig2, mod = (np.full(wv.shape, np.nan) for _ in range(3))
                 ri, ci = rows.astype(int), cols.astype(int)
-                r2[ri, ci] = ((ffit[ri, ci] - np.atleast_2d(fi)[ri, ci])
-                              / err[ri, ci]) ** 2
+                fi2 = np.atleast_2d(fi)
+                res2[ri, ci] = (ffit[ri, ci] - fi2[ri, ci]) ** 2
+                sig2[ri, ci] = err[ri, ci] ** 2
+                mod[ri, ci] = fi2[ri, ci]
+                r2 = res2 / sig2
                 for r in range(wv.shape[0]):
                     x = wv[r] / 10.0 if np.nanmax(wv[r]) > 3000 else wv[r]
                     o = np.argsort(x)
-                    pix.append((x[o], r2[r][o]))
+                    pix.append((x[o], r2[r][o], res2[r][o], sig2[r][o], mod[r][o]))
             except KeyError:
                 pass
         return dict(kind="ASAP", data=_segments(w, fl), fit=_segments(w, fi),
@@ -596,12 +676,16 @@ def tell_candidates(fit, regions, sigma=4.0, width=3, frac=0.01, sign="neg"):
 
 
 def pixel_chi2(regions, pix, tell_w=()):
-    """Original ASAP: chi2 of each region = mean squared normalised residual of the
-    fitted pixels inside [lo, hi] (all orders), without the pixels at tell_w."""
+    """Original ASAP, for every region, from the fitted pixels inside [lo, hi] (all
+    orders), without the pixels at tell_w:
+      chi2 = mean squared normalised residual
+      q    = sqrt(max(0, <res^2> - <sigma^2>)) / depth, the fractional misfit: the
+             excess rms residual in units of the line depth (1 - min of the model).
+             None when the model has no line (depth < 0.001) in the region."""
     tw = np.asarray(tell_w, float)
     for r in regions:
-        tot, n = 0.0, 0
-        for x, r2 in pix:
+        tot, sres, ssig, n, mn = 0.0, 0.0, 0.0, 0, np.inf
+        for x, r2, res2, sig2, mod in pix:
             i0, i1 = np.searchsorted(x, (r.lo, r.hi))
             v, xs = r2[i0:i1], x[i0:i1]
             ok = np.isfinite(v)
@@ -609,13 +693,24 @@ def pixel_chi2(regions, pix, tell_w=()):
                 j = np.clip(np.searchsorted(tw, xs), 1, len(tw) - 1) if len(tw) > 1 else np.zeros(len(xs), int)
                 near = np.minimum(np.abs(tw[j] - xs), np.abs(tw[np.maximum(j - 1, 0)] - xs))
                 ok &= near > 1e-6
+            if not ok.any():
+                continue
             tot += v[ok].sum(); n += int(ok.sum())
+            sres += res2[i0:i1][ok].sum(); ssig += sig2[i0:i1][ok].sum()
+            mn = min(mn, float(np.min(mod[i0:i1][ok])))
         r.chi2 = tot / n if n else None
+        depth = 1.0 - mn
+        if Q_RELATIVE:
+            r.q = (float(np.sqrt(max(0.0, (sres - ssig) / n)) / depth)
+                   if n and np.isfinite(mn) and depth > 1e-3 else None)
+        else:
+            r.q = float(np.sqrt(max(0.0, (sres - ssig) / n))) if n else None
 
 
-def window_chi2(regions, windows):
-    """linefit_shared / linefit: each region gets the chi2 of the fit window that
-    contains its centre (the nearest window centre if several)."""
+def window_chi2(regions, windows, attr="chi2"):
+    """linefit_shared / linefit: each region gets the value (chi2, or the influence
+    score with attr='z') of the fit window that contains its centre (the nearest
+    window centre if several)."""
     win = np.array([w for w in windows if np.all(np.isfinite(w))], float)
     if len(win) == 0:
         return
@@ -623,14 +718,28 @@ def window_chi2(regions, windows):
         ok = np.where((win[:, 0] <= r.c) & (r.c <= win[:, 1]))[0]
         if len(ok):
             j = ok[np.argmin(np.abs(0.5 * (win[ok, 0] + win[ok, 1]) - r.c))]
-            r.chi2 = float(win[j, 2])
+            setattr(r, attr, float(win[j, 2]))
 
 
-def filter_linelist(ll, fit, chi2_max, tell=None, mode="above"):
-    """No GUI: give every region its chi2, flag those ABOVE chi2_max (or below, with
-    mode='below'); save() then comments them out. Returns (n_flagged, n_with_chi2,
-    n_tell_pixels). tell = dict(sigma, width, frac, sign) removes telluric pixels
-    from the chi2 (original ASAP output only)."""
+def flag_note(chi2_thr=None, mode="above", q_thr=None, z_thr=None):
+    """Text written after a commented-out line, e.g. '(> 25; q > 5%)'."""
+    parts = []
+    if chi2_thr is not None:
+        parts.append("%s %.3g" % (">" if mode == "above" else "<", chi2_thr))
+    if q_thr is not None:
+        parts.append("q > " + qfmt(q_thr))
+    if z_thr is not None:
+        parts.append("influence z > %.3g" % z_thr)
+    return "(%s)" % "; ".join(parts) if parts else ""
+
+
+def filter_linelist(ll, fit, chi2_max=None, tell=None, mode="above", q_max=None, z_max=None):
+    """No GUI: give every region its chi2 (and q), flag those with chi2 ABOVE chi2_max
+    (BELOW it with mode='below') OR q ABOVE q_max (a fraction: 0.05 = 5% of the line
+    depth; original ASAP output only) OR influence score z ABOVE z_max (linefit_shared
+    with shared_influence.npz); save() then comments them out. Returns
+    (n_flagged, n_with_chi2, n_tell_pixels). tell = dict(sigma, width, frac, sign)
+    removes telluric pixels from chi2 and q (original ASAP output only)."""
     regs = ll.regions
     tw = np.zeros(0)
     if tell is not None:
@@ -639,12 +748,17 @@ def filter_linelist(ll, fit, chi2_max, tell=None, mode="above"):
         pixel_chi2(regs, fit["pix"], tw)
     else:
         window_chi2(regs, fit["chi2"])
+    if fit.get("infl"):
+        window_chi2(regs, fit["infl"], "z")
     n = 0
     for r in regs:
-        r.flag = bool(r.chi2 is not None and ((r.chi2 > chi2_max) if mode == "above"
-                                              else (r.chi2 < chi2_max)))
+        hit = chi2_max is not None and r.chi2 is not None and (
+            (r.chi2 > chi2_max) if mode == "above" else (r.chi2 < chi2_max))
+        hit = hit or (q_max is not None and r.q is not None and r.q > q_max)
+        hit = hit or (z_max is not None and r.z is not None and r.z > z_max)
+        r.flag = bool(hit)
         n += r.flag
-    ll.flag_note = "(%s %.3g)" % (">" if mode == "above" else "<", chi2_max)
+    ll.flag_note = flag_note(chi2_max, mode, q_max, z_max)
     return n, sum(r.chi2 is not None for r in regs), len(tw)
 
 
@@ -656,7 +770,7 @@ class Editor:
     BUDGET = 40000         # ... and in total (wide views of many orders)
 
     def __init__(self, ll, orders=(), outpath=None, width=0.1, fig=None,
-                 xlim=None, fit=None, tell=None, vald=None):
+                 xlim=None, fit=None, tell=None, vald=None, vstep=1.0):
         import matplotlib.pyplot as plt
         from matplotlib.patches import Rectangle
         from matplotlib.transforms import blended_transform_factory
@@ -675,6 +789,8 @@ class Editor:
         self.thr = 0.0                 # chi2 threshold
         self.has_chi2 = False
         self.outpath = outpath or ll.path
+        self.vstep = float(vstep)      # km/s per press of v / V / r / R
+        self.vtot = [0.0, 0.0]         # total shift, total widening this session (km/s)
         self.width = width
         self.pending = None            # ("add", x0) | ("edge",)
         self.sel = None                # (region, "lo"/"hi")
@@ -820,6 +936,10 @@ class Editor:
             lines = [str(n)]
             if r.chi2 is not None:
                 lines.append(r"$\chi^2_r$ %.2f" % r.chi2)
+            if r.q is not None:
+                lines.append("q " + qfmt(r.q))
+            if r.z is not None:
+                lines.append(r"z %.1f" % r.z)
             if nt:
                 lines.append(u"\u26a0 %d" % nt)
             txt.set_text("\n".join(lines))
@@ -985,6 +1105,7 @@ class Editor:
         centre, and build the threshold slider and mode button."""
         from matplotlib.widgets import Slider, Button
         self.pix = self.fit.get("pix") if isinstance(getattr(self, "fit", None), dict) else None
+        self.windows = windows
         if self.pix:
             self.region_chi2()
         else:
@@ -1005,6 +1126,83 @@ class Editor:
         self.button = Button(ax_b, "", hovercolor="0.9")
         self.button.on_clicked(lambda ev: self.cycle_mode())
         self.thr = hi             # starts above every chi2: nothing flagged yet
+        self.setup_q()
+        self.setup_z()
+
+    def setup_z(self):
+        """Third slider: threshold on the leave-one-line-out influence score z
+        (linefit_shared output with shared_influence.npz)."""
+        from matplotlib.widgets import Slider
+        self.has_z = False
+        self.zthr = 1e9
+        infl = (self.fit or {}).get("infl") if isinstance(getattr(self, "fit", None), dict) else None
+        if not infl:
+            return
+        window_chi2(self.ll.regions, infl, "z")
+        vals = np.array([r.z for r in self.ll.regions if r.z is not None])
+        if len(vals) == 0:
+            return
+        self.has_z = True
+        pos = vals[vals > 0]
+        lo = max(pos.min() if len(pos) else 0.1, 0.05) * 0.9
+        hi = max(vals.max(), lo * 1.5) * 1.1
+        y = self.widget_row()
+        ax_s = self.fig.add_axes([0.14, y, 0.45, 0.03])
+        self.zslider = Slider(ax_s, "influence z threshold", np.log10(lo), np.log10(hi),
+                              valinit=np.log10(hi), color="C3")
+        self.zslider.valtext.set_text("%.1f" % hi)
+        self.zslider.on_changed(self._on_zslider)
+        self.zthr = hi            # starts above every score: nothing flagged yet
+
+    def _on_zslider(self, v):
+        self.zthr = 10.0 ** v
+        self.zslider.valtext.set_text("%.1f" % self.zthr)
+        self.sync()
+
+    def set_z_threshold(self, value):
+        """Set the influence threshold z."""
+        self.zthr = float(value)
+        if getattr(self, "has_z", False):
+            self.zslider.eventson = False
+            self.zslider.set_val(np.log10(self.zthr))
+            self.zslider.eventson = True
+            self.zslider.valtext.set_text("%.1f" % self.zthr)
+        self.sync()
+
+    def setup_q(self):
+        """Second slider: threshold on the fractional misfit q (original ASAP output)."""
+        from matplotlib.widgets import Slider
+        self.has_q = False
+        self.qthr = 1.0
+        vals = np.array([r.q for r in self.ll.regions if r.q is not None])
+        if not getattr(self, "pix", None) or len(vals) == 0:
+            return
+        self.has_q = True
+        pos = vals[vals > 0]
+        lo = max(pos.min() if len(pos) else 1e-3, 1e-4) * 0.9
+        hi = max(vals.max(), lo * 1.5) * 1.1
+        y = self.widget_row()
+        ax_s = self.fig.add_axes([0.14, y, 0.45, 0.03])
+        self.qslider = Slider(ax_s, "misfit q threshold", np.log10(lo), np.log10(hi),
+                              valinit=np.log10(hi), color="C3")
+        self.qslider.valtext.set_text(qfmt(hi))
+        self.qslider.on_changed(self._on_qslider)
+        self.qthr = hi            # starts above every q: nothing flagged yet
+
+    def _on_qslider(self, v):
+        self.qthr = 10.0 ** v
+        self.qslider.valtext.set_text(qfmt(self.qthr))
+        self.sync()
+
+    def set_q_threshold(self, value):
+        """Set the q threshold (a fraction, 0.05 = 5% of the line depth)."""
+        self.qthr = float(value)
+        if getattr(self, "has_q", False):
+            self.qslider.eventson = False
+            self.qslider.set_val(np.log10(self.qthr))
+            self.qslider.eventson = True
+            self.qslider.valtext.set_text(qfmt(self.qthr))
+        self.sync()
 
     def _on_slider(self, v):
         self.thr = 10.0 ** v
@@ -1025,22 +1223,70 @@ class Editor:
             self.slider.valtext.set_text("%.2f" % self.thr)
         self.sync()
 
+    def _grow(self, slider, vals, attr, fmt, floor):
+        """Widen a threshold slider (log scale) when the regions now hold values
+        outside its range, e.g. after adding a region: otherwise such a region
+        stays flagged whatever the slider says. A threshold that sat at the top
+        of the range (nothing flagged) stays at the top."""
+        vals = [v for v in vals if v is not None and np.isfinite(v)]
+        if not vals:
+            return
+        cur_hi, cur_lo = 10.0 ** slider.valmax, 10.0 ** slider.valmin
+        pos = [v for v in vals if v > 0]
+        need_hi = max(vals) * 1.1
+        need_lo = max(min(pos), floor) * 0.9 if pos else cur_lo
+        if need_hi <= cur_hi * (1 + 1e-9) and need_lo >= cur_lo * (1 - 1e-9):
+            return
+        thr = getattr(self, attr)
+        at_max = thr >= cur_hi * (1 - 1e-6)
+        slider.valmax = np.log10(max(need_hi, cur_hi))
+        slider.valmin = np.log10(min(need_lo, cur_lo))
+        slider.ax.set_xlim(slider.valmin, slider.valmax)
+        if at_max:
+            thr = 10.0 ** slider.valmax
+            setattr(self, attr, thr)
+        slider.eventson = False
+        slider.set_val(np.log10(thr))
+        slider.eventson = True
+        slider.valtext.set_text(fmt(thr))
+
     def compute_flags(self):
+        regs = self.ll.regions
         if getattr(self, "pix", None):
             self.region_chi2()                  # regions may have been added / moved
+        elif self.has_chi2:                     # window values: new regions take those of their window
+            window_chi2([r for r in regs if r.chi2 is None], self.windows)
+            infl = (self.fit or {}).get("infl") if isinstance(getattr(self, "fit", None), dict) else None
+            if infl and getattr(self, "has_z", False):
+                window_chi2([r for r in regs if r.z is None], infl, "z")
+        if self.has_chi2:
+            self._grow(self.slider, [r.chi2 for r in regs], "thr", lambda v: "%.2f" % v, 1e-3)
+        if getattr(self, "has_q", False):
+            self._grow(self.qslider, [r.q for r in regs], "qthr", qfmt, 1e-4)
+        if getattr(self, "has_z", False):
+            self._grow(self.zslider, [r.z for r in regs], "zthr", lambda v: "%.1f" % v, 0.05)
         n = 0
+        qon = getattr(self, "has_q", False) and self.mode == "above"       # q: only "above"
+        zon = getattr(self, "has_z", False) and self.mode == "above"       # z: only "above"
         for r in self.ll.regions:
-            r.flag = bool(self.has_chi2 and self.mode != "off" and r.chi2 is not None
-                          and ((r.chi2 < self.thr) if self.mode == "below"
-                               else (r.chi2 > self.thr)))
+            hit = bool(self.has_chi2 and self.mode != "off" and r.chi2 is not None
+                       and ((r.chi2 < self.thr) if self.mode == "below"
+                            else (r.chi2 > self.thr)))
+            hit = hit or bool(qon and r.q is not None and r.q > self.qthr)
+            hit = hit or bool(zon and r.z is not None and r.z > self.zthr)
+            r.flag = hit
             n += r.flag
         sym = {"below": "<", "above": ">", "off": "off"}[self.mode]
-        self.ll.flag_note = "(%s %.3g)" % (sym, self.thr) if self.mode != "off" else ""
+        self.ll.flag_note = (flag_note(self.thr, self.mode, self.qthr if qon else None,
+                                  self.zthr if zon else None)
+                             if self.mode != "off" else "")
         if self.has_chi2:
             tot = sum(r.chi2 is not None for r in self.ll.regions)
             self.button.label.set_text(
                 "flag" if self.mode == "off" else
-                r"flag $\chi^2_r$ %s %.2f" % (sym, self.thr))
+                r"flag $\chi^2_r$ %s %.2f" % (sym, self.thr)
+                + (" | q > " + qfmt(self.qthr) if qon else "")
+                + (" | z > %.1f" % self.zthr if zon else ""))
             self.button.label.set_text(
                 self.button.label.get_text() + "   (%d / %d)" % (n, tot))
         return n
@@ -1192,6 +1438,8 @@ class Editor:
             self.sync()
         elif k in ("n", "N"):
             self.next_tell(+1 if k == "n" else -1)
+        elif k in ("v", "V", "r", "R"):
+            self.velocity_edit(k)
         elif k in ("m", "z"):
             role = "fit" if k == "m" else "zero"
             self.show[role] = not self.show[role]
@@ -1252,6 +1500,26 @@ class Editor:
                 else:
                     self.say("edge cannot cross the other one")
                 self.sync()
+
+    def velocity_edit(self, k):
+        """v / V: widen / narrow ALL regions by one velocity step on each side
+        (e.g. to allow for rotation); r / R: shift ALL regions to the right
+        (red, +v) / left (blue) by one step."""
+        self.cancel()
+        step = self.vstep
+        if k in ("v", "V"):
+            dv = step if k == "v" else -step
+            n = self.ll.widen_all(dv)
+            self.vtot[1] += dv * (n > 0)
+            self.say("all regions %s by %.2f km/s each side (total %+.2f km/s); %d changed"
+                     % ("widened" if dv > 0 else "narrowed", step, self.vtot[1], n))
+        else:
+            dv = step if k == "r" else -step
+            self.ll.shift_all(dv)
+            self.vtot[0] += dv
+            self.say("all regions shifted %s by %.2f km/s (total %+.2f km/s); 'w' writes"
+                     % ("right (red)" if dv > 0 else "left (blue)", step, self.vtot[0]))
+        self.sync()
 
     def nudge(self, k):
         if self.sel is None:
@@ -1314,6 +1582,19 @@ def build_parser():
                    help="Teff selecting the VALD file (default: results.txt, else 4000)")
     p.add_argument("--vald-depth", type=float, default=0.2,
                    help="initial minimum line depth shown (0-1, default 0.2)")
+    p.add_argument("--shift-rv", type=float, default=None, metavar="KMS",
+                   help="shift ALL regions by this radial velocity (km/s, > 0 = right / red) "
+                        "before anything else. Alone it needs no window: the list is "
+                        "written to --out (or over the input, with a .bak copy)")
+    p.add_argument("--widen-rv", type=float, default=None, metavar="KMS",
+                   help="move both edges of ALL regions outward by this velocity (km/s; "
+                        "negative narrows); applied after --shift-rv. Alone: no window")
+    p.add_argument("--vstep", type=float, default=1.0, metavar="KMS",
+                   help="velocity step (km/s) of the keys v/V (widen/narrow all regions) "
+                        "and r/R (shift all regions right/left); default 1")
+    p.add_argument("--deapply-normfactor", action="store_true",
+                   help="original ASAP output: the saved ERROR already holds sqrt(NORMFAC); "
+                        "divide it out for chi2 and q (default: use ERROR as saved)")
     p.add_argument("--chi2-max", type=float, default=None, metavar="X",
                    help="NON-INTERACTIVE: no window. Comment out (keep, with a note) every "
                         "region whose chi2 is ABOVE X and write the list to --out (or over "
@@ -1321,6 +1602,14 @@ def build_parser():
                         "telluric pixels from the chi2 first")
     p.add_argument("--chi2-min", type=float, default=None, metavar="X",
                    help="NON-INTERACTIVE like --chi2-max, but comments out chi2 BELOW X")
+    p.add_argument("--q-max", type=float, default=None, metavar="PCT",
+                   help="NON-INTERACTIVE (alone or with --chi2-max / --chi2-min): comment out "
+                        "regions whose fractional misfit q (excess rms residual in %% of the "
+                        "line depth; original ASAP output) is ABOVE PCT, e.g. 5")
+    p.add_argument("--z-max", type=float, default=None, metavar="Z",
+                   help="NON-INTERACTIVE (alone or with the other cuts): comment out regions "
+                        "whose leave-one-line-out influence score (asap.linefit_shared, "
+                        "shared_influence.npz) is ABOVE Z, e.g. 3")
     p.add_argument("--tell-sigma", type=float, default=4.0,
                    help="telluric candidates: deviation threshold in robust sigmas (4)")
     p.add_argument("--tell-width", type=int, default=3,
@@ -1342,46 +1631,75 @@ def build_parser():
 
 
 def batch(args):
-    """--chi2-max / --chi2-min: filter the list without opening a window."""
-    if args.fit is None:
-        sys.exit("--chi2-max / --chi2-min need --fit DIR")
+    """No window: --shift-rv / --widen-rv move the regions, --chi2-max / --chi2-min /
+    --q-max / --z-max comment out the bad ones, and the list is written."""
+    cuts = (args.chi2_max, args.chi2_min, args.q_max, args.z_max)
+    docuts = any(c is not None for c in cuts)
+    if docuts and args.fit is None:
+        sys.exit("--chi2-max / --chi2-min / --q-max / --z-max need --fit DIR")
     if args.chi2_max is not None and args.chi2_min is not None:
         sys.exit("use only one of --chi2-max and --chi2-min")
     ll = LineList(args.linelist)
-    fit = load_fit(args.fit)
+    if args.shift_rv is not None:
+        ll.shift_all(args.shift_rv)
+        print("all %d regions shifted by %+g km/s" % (len(ll.regions), args.shift_rv))
+    if args.widen_rv is not None:
+        n = ll.widen_all(args.widen_rv)
+        print("%d of %d regions %s by %g km/s on each side"
+              % (n, len(ll.regions), "widened" if args.widen_rv > 0 else "narrowed", abs(args.widen_rv)))
+    if not docuts:
+        out = ll.save(args.out or args.linelist)
+        print("wrote %s" % out)
+        return 0
+    fit = load_fit(args.fit, args.deapply_normfactor)
+    if args.z_max is not None and not fit.get("infl"):
+        sys.exit("--z-max needs asap.linefit_shared output with shared_influence.npz "
+                 "(run it with --influence N)")
+    if args.q_max is not None and not fit.get("pix"):
+        sys.exit("--q-max needs the original ASAP output (fit-data.fits): the errors are "
+                 "not saved by %s" % fit["kind"])
     tell = None
     if args.tell:
         tell = dict(sigma=args.tell_sigma, width=args.tell_width,
                     frac=args.tell_frac, sign=args.tell_sign)
-    mode, thr = ("above", args.chi2_max) if args.chi2_max is not None else ("below", args.chi2_min)
-    nfl, nchi, ntell = filter_linelist(ll, fit, thr, tell, mode)
+    mode, thr = (("above", args.chi2_max) if args.chi2_max is not None else
+                 ("below", args.chi2_min) if args.chi2_min is not None else ("above", None))
+    qmax = None if args.q_max is None else (args.q_max / 100.0 if Q_RELATIVE else args.q_max)
+    nfl, nchi, ntell = filter_linelist(ll, fit, thr, tell, mode, qmax, args.z_max)
     if nchi == 0:
         sys.exit("no region could be matched to the fit: nothing written")
     out = ll.save(args.out or args.linelist)
     chi = np.array([r.chi2 for r in ll.regions if r.chi2 is not None])
     print("%s output, %d regions (%d with a chi2; median %.2f, max %.2f)"
           % (fit["kind"], len(ll.regions), nchi, np.median(chi), chi.max()))
+    qs = np.array([r.q for r in ll.regions if r.q is not None])
+    if len(qs):
+        print("misfit q: median %s, max %s" % (qfmt(np.median(qs)), qfmt(qs.max())))
     if tell is not None:
-        print("%d telluric pixel(s) left out of the chi2" % ntell)
-    print("%d region(s) with chi2 %s %g commented out; wrote %s"
-          % (nfl, ">" if mode == "above" else "<", thr, out))
+        print("%d telluric pixel(s) left out" % ntell)
+    print("%d region(s) commented out %s; wrote %s" % (nfl, ll.flag_note, out))
     for r in ll.regions:
         if r.flag:
-            print("   %.5f nm  chi2 %.2f" % (r.c, r.chi2))
+            print("   %.5f nm  chi2 %s  q %s  z %s" % (
+                r.c, "-" if r.chi2 is None else "%.2f" % r.chi2,
+                "-" if r.q is None else qfmt(r.q),
+                "-" if r.z is None else "%.1f" % r.z))
     return 0
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    if args.chi2_max is not None or args.chi2_min is not None:
-        return batch(args)
+    cuts = (args.chi2_max, args.chi2_min, args.q_max, args.z_max)
+    if any(c is not None for c in cuts) or args.shift_rv is not None or args.widen_rv is not None:
+        return batch(args)                      # no window
     import matplotlib.pyplot as plt
-    for name, drop in (("keymap.back", ("left",)), ("keymap.forward", ("right",))):
+    for name, drop in (("keymap.back", ("left",)), ("keymap.forward", ("right", "v")),
+                       ("keymap.home", ("r",))):
         plt.rcParams[name] = [k for k in plt.rcParams[name] if k not in drop]
     ll = LineList(args.linelist)
     orders = load_obs(args.obs, args.rv) if args.obs else []
     print("%d regions. Press ? in the window for the keys." % len(ll.regions))
-    fit = load_fit(args.fit) if args.fit else None
+    fit = load_fit(args.fit, args.deapply_normfactor) if args.fit else None
     if fit is not None:
         print("Best fit from %s output (%d regions)." % (fit["kind"], len(fit["fit"])))
     tell = None
@@ -1408,7 +1726,7 @@ def main(argv=None):
             excl = [n for item in args.vald_exclude for n in item.split(",") if n.strip()]
             vald = dict(path=path, rv=rv, depth=args.vald_depth, exclude=excl)
     ed = Editor(ll, orders, args.out, args.width, xlim=args.xlim, fit=fit,
-                tell=tell, vald=vald)
+                tell=tell, vald=vald, vstep=args.vstep)
     plt.show()
 
 
