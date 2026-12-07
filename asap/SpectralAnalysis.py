@@ -227,6 +227,13 @@ class SpectralAnalysis:
     can be changed using the update functions.'''
 
     def __init__(self, **kargs):
+
+        ## Parameters for the fine adjusment of the continuum
+        self.contAdjust = False
+        self.contAdjMaxA = 0.01   # max |offset| (relative)
+        self.contAdjMaxB = 0.01   # max |tilt| across a window (relative)
+        self.contAdj_last = None  # last (da, db) per region, for diagnostics
+
         self.s_list = None
         self.student_nu = 1 ## student-t degrees of freedom
         self.fit_student_nu = False ## Whether we fit the student
@@ -350,6 +357,7 @@ class SpectralAnalysis:
         self.autoLogg = False
         self.errorsAdj = False ## Informational variable (only used to keep track)
         self.file_struc = '{}g{:0.1f}z{:0.2f}a{:.2f}b{:04.0f}p{:0.1f}rot{:0.2f}beta{:0.2f}.hdf5'
+        self.file_struc2 = '{}g{:0.1f}z{:0.2f}a{:.2f}b{:04.0f}p{:0.2f}rot{:0.2f}beta{:0.2f}.hdf5'
         self.latex = False
         self.instrument = 'spirou'
         self.fitTeff2 = False
@@ -556,6 +564,10 @@ class SpectralAnalysis:
         fitRot      = config.getboolean('MAIN', 'fitRot')
         vsini       = float(config['MAIN']['vsini'])
         try:
+            guessed_rv        = float(config['MAIN']['guessed_rv'])
+        except:
+            guessed_rv = 0.
+        try:
             vinstru   = float(config['MAIN']['vinstru'])
         except:
             vinstru  = 4.3
@@ -682,6 +694,11 @@ class SpectralAnalysis:
             alphaarray = np.arange(_array[0], _array[1]+_array[2], _array[2])
         ## ADVANCED OPTIONS
         adjCont     = config.getboolean('ADVANCED', 'adjCont')
+        ## For the fine adjusment of the continuum:
+        contAdjust  = config.getboolean('ADVANCED', 'contAdjust', fallback=False)
+        contAdjMaxA = config.getfloat('ADVANCED', 'contAdjMaxA', fallback=0.01)
+        contAdjMaxB = config.getfloat('ADVANCED', 'contAdjMaxB', fallback=0.01)
+        ##
         guessRV     = config.getboolean('ADVANCED', 'guessRV')
         resampleVel = config.getboolean('ADVANCED', 'resampleVel')
         debugMode   = config.getboolean('ADVANCED', 'debugMode')
@@ -829,7 +846,9 @@ class SpectralAnalysis:
             self.update_alphas(alphaarray)
         ## ADVANCED OPTIONS
         self.set_adjcont(adjCont)
+        self.set_contAdjust(contAdjust, contAdjMaxA, contAdjMaxB)
         self.set_guessRV(guessRV)
+        self.set_guessed_rv(guessed_rv)
         self.set_resampleVel(resampleVel)
         self.set_debugMode(debugMode)
         self.set_interpFunc(interpFunc)
@@ -1084,8 +1103,16 @@ class SpectralAnalysis:
         self.fitrv = fitrv ## Must be a boolean
     def set_adjcont(self, adjcont):
         self.adjcont = adjcont ## Must be a boolean
+    def set_contAdjust(self, contAdjust, maxA=0.01, maxB=0.01):
+        if isinstance(contAdjust, str):
+            contAdjust = contAdjust.strip().lower() == 'true'
+        self.contAdjust = bool(contAdjust)
+        self.contAdjMaxA = float(maxA)
+        self.contAdjMaxB = float(maxB)
     def set_guessRV(self, guessRV):
         self.guessRV = guessRV ## Must be a boolean
+    def set_guessed_rv(self, guessed_rv):
+        self.guessed_rv = guessed_rv ## Must be a boolean
     def set_rv(self, rv):
         self.rv = rv ## Must be a boolean
     def set_fitFields(self, fitFields):
@@ -1312,6 +1339,10 @@ class SpectralAnalysis:
         self.set_pathtodata(res['input_pathToData'])
         self.set_linelist(res['input_lineListFile'])
         self.set_adjcont(res['input_adjCont'])
+        if 'input_contAdjust' in res:
+            self.set_contAdjust(res['input_contAdjust'],
+                                res.get('input_contAdjMaxA', 0.01),
+                                res.get('input_contAdjMaxB', 0.01))
         self.set_star(res['star'])
 
         ## For now I also ignore other things...
@@ -1582,6 +1613,10 @@ class SpectralAnalysis:
         diffarr = np.diff(med_wvl[-1])
         refpoint = diffarr[-1] ## This is the reference we typically use to adjust the window length
         windowlength = round(400 * 0.165 / refpoint) ## We found that 400 windows work well for SPIRou data (sampled at about 0.165 nm at the end of the domain)
+
+        ## Increase the window length based on the estimated vsini
+        if self.vsini>10:
+            windowlength = 200
 
         ## If we have a large shift we should review the orders selection to 
         ## identify the best region.
@@ -2549,6 +2584,13 @@ class SpectralAnalysis:
                                                               alpha, B*1000, 
                                                               phase, rot, beta)
                                 filename = pathtogrid + ztfile
+                                if not os.path.isfile(filename):
+                                    ztfile_struct2 = self.file_struc2
+                                    beta = 90.
+                                    ztfile = ztfile_struct2.format(teff, logg, mh, 
+                                                                alpha, B*1000, 
+                                                                phase, rot, beta)
+                                    filename = pathtogrid + ztfile
                                 with h5py.File(filename, 'r') as h5f:
                                     if 'wavelink' in h5f.keys():
                                         w = h5f['wavelink']['wave'][()]
@@ -2794,8 +2836,32 @@ class SpectralAnalysis:
         elif self.diskIntegrationMode==0: fit_v = self.gen_spec_int_spectra(*args)
         elif self.diskIntegrationMode==2: fit_v = self.gen_spec_int_pca(*args)
         elif self.diskIntegrationMode==3: fit_v = self.gen_spec_NN_pca(*args)
+        if self.contAdjust:
+            fit_v = self.apply_cont_adjust(fit_v)
         return fit_v
     
+    def apply_cont_adjust(self, fit):
+        '''Multiply the model in each region by (1 + da + db*x), x = wavelength
+        rescaled to [-0.5, 0.5] across the region; (da, db) minimize the chi2 on
+        the fitted pixels (IDXTOFIT) with |da| <= contAdjMaxA, |db| <= contAdjMaxB.'''
+        fit = np.array(fit, dtype=float, copy=True)
+        nreg = len(fit)
+        corr = np.zeros((nreg, 2))
+        ireg, ipix = self.IDXTOFIT
+        for r in range(nreg):
+            w = self.obs_wvl[r]
+            x = (w - 0.5*(w[0] + w[-1])) / (w[-1] - w[0])
+            idx = ipix[ireg == r]
+            if len(idx) < 3:
+                continue
+            da, db = norm_tools.small_linear_continuum(
+                self.obs_flux_tofit[r][idx], fit[r][idx], self.obs_err[r][idx],
+                x[idx], self.contAdjMaxA, self.contAdjMaxB)
+            fit[r] = fit[r] * (1.0 + da + db*x)
+            corr[r] = [da, db]
+        self.contAdj_last = corr
+        return fit
+
     def gen_spec_NN_pca(self, obs_wvl, obs_flux, obs_err, nan_mask, nwvls, grid_n, 
              coeffs, T, L, M, A,
              teffs, loggs, mhs, alphas, vb=None, rv=None,  
@@ -3331,7 +3397,7 @@ class SpectralAnalysis:
         ## SYNTHETIC spectrum. IF it is applied to the observation spectrum
         ## This means that we will not have the synhtetic spectrum on the same
         ## wavelength grid, and that will be a major problem.
-        nwvls_shift = nwvls * dopshift
+        # nwvls_shift = nwvls * dopshift
         ## We need to make a check here: if the radial velocity is so large that
         ## the spectrum is out the window we are going to have a problem.
         ## I is equivalent to adding a prior, but we do not want to the code to fail here.
@@ -3341,10 +3407,21 @@ class SpectralAnalysis:
 
         ## Here we determine the correct veiling
         # myveiling = veiling_function(veilingFac, nwvls_shift)
-        
+
+        ## OPTION A        
+        nwvls_shift = nwvls * dopshift
+
         args = [0, nwvls_shift, mergedspec, obs_wvl, obs_flux, obs_err, 
                 nan_mask, totvb, vmac, vsini, 
                 0, 0, 0, '0', self.adjcont, 'line']
+
+        # ## OPTION B        
+        # dopshift = tls.doppler(-rv)
+        # nobs_wvl = obs_wvl * dopshift
+
+        # args = [0, nwvls, mergedspec, nobs_wvl, obs_flux, obs_err, 
+        #         nan_mask, totvb, vmac, vsini, 
+        #         0, 0, 0, '0', self.adjcont, 'line']
         ## fit is the model after broadening and adjustment
         _, _, _, fit, _, _, [cs, cs2], _, _ = broaden_spectra(args, 
                                                         macProf=self.vmacMode)
@@ -5162,6 +5239,9 @@ class SpectralAnalysis:
                         'str:input_lineListFile',
                         'str:input_normFactorFile',
                         'str:input_adjCont',
+                        'str:input_contAdjust',
+                        'cst:input_contAdjMaxA',
+                        'cst:input_contAdjMaxB',
                         # 'str:input_guessRV', ## computed during run
                         'str:input_resampleVel',
                         'str:input_errType',
@@ -5171,9 +5251,9 @@ class SpectralAnalysis:
         jack = getattr(self, 'jack_inflation', None)
         fitted = list(self.PARAMS_FIT)
         if self.fitFields and len(self.bs) > 1:
-            fitted.append('mag_average')
+            fitted.append('mag_max_lnlike')
         jackdict = dict(zip(fitted, jack)) if jack is not None else {}
-        allnames = list(self.AVAILABLE_PARAMS) + ['mag_average']
+        allnames = list(self.AVAILABLE_PARAMS) + ['mag_max_lnlike']
         pos = resfile_keys.index('cst:bic') + 1
         resfile_keys[pos:pos] = [f'cst:{n}_jack' for n in allnames]
         for n in allnames:
@@ -5285,6 +5365,9 @@ class SpectralAnalysis:
         resdict['input_lineListFile'] = self.linelist
         resdict['input_normFactorFile'] = self.normfacfile
         resdict['input_adjCont'] = self.adjcont
+        resdict['input_contAdjust'] = str(self.contAdjust)
+        resdict['input_contAdjMaxA'] = self.contAdjMaxA
+        resdict['input_contAdjMaxB'] = self.contAdjMaxB
         # resdict['input_guessRV'] = self.guessRV ## Value may have been updated
         resdict['input_resampleVel'] = self.resampleVel
         resdict['input_errType'] = self.errType

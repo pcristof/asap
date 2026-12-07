@@ -521,3 +521,44 @@ def revert_normalize_axis(a,b):
     '''
     c = a*(np.max(b)-np.min(b))+np.mean(b)
     return c
+
+def small_linear_continuum(obs, mod, err, x, max_a=0.01, max_b=0.01):
+    '''Small multiplicative linear correction (1 + da + db*x) of a model
+    that minimizes chi2 = sum(((obs - mod*(1 + da + db*x)) / err)**2),
+    with hard limits |da| <= max_a and |db| <= max_b.
+    x should be the wavelength rescaled to [-0.5, 0.5] over the window, so
+    that db is the total relative tilt across the window.
+    Returns (da, db). Returns (0, 0) if fewer than 3 valid points.'''
+    ok = np.isfinite(obs) & np.isfinite(mod) & np.isfinite(err) & (err > 0)
+    if ok.sum() < 3:
+        return 0.0, 0.0
+    w = 1.0 / err[ok]
+    A = np.vstack([mod[ok] * w, mod[ok] * x[ok] * w]).T     # design matrix
+    y = (obs[ok] - mod[ok]) * w                             # residual to explain
+    lo = np.array([-max_a, -max_b]); hi = np.array([max_a, max_b])
+
+    def chi2(p):
+        r = y - A @ p
+        return r @ r
+
+    ## Unconstrained solution
+    ATA = A.T @ A; ATy = A.T @ y
+    try:
+        p = np.linalg.solve(ATA, ATy)
+        if np.all(p >= lo) and np.all(p <= hi):
+            return float(p[0]), float(p[1])
+    except np.linalg.LinAlgError:
+        pass
+    ## Otherwise the optimum lies on the boundary of the box: test each edge
+    ## (one parameter at a limit, the other optimized and clipped) and corners
+    best, bestp = np.inf, np.zeros(2)
+    for i in (0, 1):
+        j = 1 - i
+        for v in (lo[i], hi[i]):
+            p = np.zeros(2); p[i] = v
+            den = ATA[j, j]
+            p[j] = np.clip((ATy[j] - ATA[j, i] * v) / den, lo[j], hi[j]) if den > 0 else 0.0
+            c = chi2(p)
+            if c < best:
+                best, bestp = c, p
+    return float(bestp[0]), float(bestp[1])
