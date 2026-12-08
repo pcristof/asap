@@ -1319,22 +1319,33 @@ class SpectralAnalysis:
         self.set_logg(res['logg'])
         self.set_mh(res['mh'])
         self.set_alpha(res['afe'])
-        self.update_bs(res['mag_components'])
-        self.update_fillFactors(res['mag_ff'])
-        self.set_guessRV(res['guess_rv'])
+        self.update_bs(np.asarray(res['mag_components']))
+        self.update_fillFactors(np.asarray(res['mag_ff']))
+        self.set_guessRV(False)
+        self.set_guessed_rv(res['guess_rv'])
         self.set_rv(res['rv'])
         self.set_vsini(res['vsini'])
         self.set_vmac(res['vmac'])
         self.set_vmacMode(res['vmac_mode'])
         self.set_instrument(res['input_instrument'])
-        ## For now I ignore the vielling factors
+        if 'vb' not in res:
+            raise Exception('vb missing from results file (written before vb was saved)')
+        self.set_vb(res['vb'])
+        ## Veiling (teff2 not handled)
+        self.set_veilingBands(res['veiling_bands'])
+        self.set_veilingFac(np.asarray(res['veiling']))
+        self.set_fitVeiling(res['input_fitVeiling'] == 'True')
+        if self.fitVeiling:
+            self.set_fitBands(res['input_fitBands'])
+        ## Likelihood
+        self.student_nu = res['student_t_dof']
+        if 'lnlike_mode' in res:
+            self.lnlike_mode = res['lnlike_mode']
 
-        # self.update_veil
-
-        self.update_teffs(res['input_teffArray'])
-        self.update_loggs(res['input_loggArray'])
-        self.update_mhs(res['input_mhArray'])
-        self.update_alphas(res['input_alphaArray'])
+        self.update_teffs(np.asarray(res['input_teffArray']))
+        self.update_loggs(np.asarray(res['input_loggArray']))
+        self.update_mhs(np.asarray(res['input_mhArray']))
+        self.update_alphas(np.asarray(res['input_alphaArray']))
         self.set_pathtogrid(res['input_pathToGrid'])
         self.set_pathtodata(res['input_pathToData'])
         self.set_linelist(res['input_lineListFile'])
@@ -1346,14 +1357,14 @@ class SpectralAnalysis:
         self.set_star(res['star'])
 
         ## For now I also ignore other things...
-        self.set_fitrot(bool(res['input_fitRot']))
-        self.set_fitmac(bool(res['input_fitMac']))
-        self.set_fitFields(bool(res['input_fitFields']))
-        self.set_fitrv(bool(res['input_fitRV']))
-        self.set_fitTeff(bool(res['input_fitTeff']))
-        self.set_fitLogg(bool(res['input_fitLogg']))
-        self.set_fitMh(bool(res['input_fitMh']))
-        self.set_fitAlpha(bool(res['input_fitAlpha']))
+        self.set_fitrot(res['input_fitRot'] == 'True')
+        self.set_fitmac(res['input_fitMac'] == 'True')
+        self.set_fitFields(res['input_fitFields'] == 'True')
+        self.set_fitrv(res['input_fitRV'] == 'True')
+        self.set_fitTeff(res['input_fitTeff'] == 'True')
+        self.set_fitLogg(res['input_fitLogg'] == 'True')
+        self.set_fitMh(res['input_fitMh'] == 'True')
+        self.set_fitAlpha(res['input_fitAlpha'] == 'True')
 
     #####################################
     #### ---- LOAD OBSERVATIONS ---- ####
@@ -5180,7 +5191,7 @@ class SpectralAnalysis:
         resfile_keys = ['sep:#', 'str:datetime', 'cst:run_time', 
                         'str:star', 'str:input_filename', 
                         'sep:-',
-                        'flt:teff', 'flt:logg', 'flt:mh', 'flt:afe', 
+                        'flt:teff', 'flt:logg', 'flt:mh', 'flt:afe', 'flt:vb', 
                         'flt:vsini', 'flt:vmac', 'str:vmac_mode', 
                         'flt:guess_rv', 'flt:rv',
                         'flt:mag_max_lnlike', 
