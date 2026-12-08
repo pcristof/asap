@@ -324,6 +324,26 @@ def doppler(v):
     return np.sqrt((1.0 + v / _C_KMS) / (1.0 - v / _C_KMS))
 
 
+def asap_widening(folder):
+    """dv (km/s) by which ASAP's create_regions widened the regions of the run in
+    `folder`: max(0, vsini + 2 vmac - 5), from its config_copy.ini [MAIN]. None
+    if that file / those keys are missing."""
+    import configparser
+    cfg = configparser.ConfigParser()
+    if not cfg.read(os.path.join(folder, "config_copy.ini")):
+        return None
+    try:
+        return max(0.0, cfg.getfloat("MAIN", "vsini") + 2 * cfg.getfloat("MAIN", "vmac") - 5.0)
+    except (configparser.Error, ValueError):
+        return None
+
+
+def widened(lo, hi, dv):
+    """[lo, hi] widened by dv (km/s) on each side, as create_regions does."""
+    pad = 0.5 * (lo + hi) * dv / _C_KMS
+    return lo - pad, hi + pad
+
+
 def load_obs(path, rv=0.0):
     """List of (wavelength_nm, flux) per order, wavelengths shifted by rv
     (km/s) like SpectralAnalysis.load_obs. Reads the .fits layouts used by ASAP
@@ -770,13 +790,14 @@ class Editor:
     BUDGET = 40000         # ... and in total (wide views of many orders)
 
     def __init__(self, ll, orders=(), outpath=None, width=0.1, fig=None,
-                 xlim=None, fit=None, tell=None, vald=None, vstep=1.0):
+                 xlim=None, fit=None, tell=None, vald=None, vstep=1.0, dv=0.0):
         import matplotlib.pyplot as plt
         from matplotlib.patches import Rectangle
         from matplotlib.transforms import blended_transform_factory
         self._Rectangle = Rectangle
         self.plt = plt
         self.ll = ll
+        self.dv = float(dv)            # display only: regions drawn widened by dv (km/s), as in ASAP
         self.fitinfo = fit
         orders = list(orders)
         if not orders and fit is not None and fit["data"] is not None:
@@ -923,8 +944,9 @@ class Editor:
                                    color="C0", clip_on=True)
                 a = self.art[id(r)] = (rect, tick, txt)
             rect, tick, txt = a
-            rect.set_x(r.lo)
-            rect.set_width(r.hi - r.lo)
+            lo, hi = widened(r.lo, r.hi, self.dv)
+            rect.set_x(lo)
+            rect.set_width(hi - lo)
             tick.set_xdata([r.c, r.c])
             txt.set_x(0.5 * (r.lo + r.hi))
             col = "C3" if r.flag else "C0"
@@ -1625,6 +1647,9 @@ def build_parser():
                    help="write here instead of overwriting the input list")
     p.add_argument("--width", type=float, default=0.1,
                    help="width in nm of regions added with 'A' (default 0.1)")
+    p.add_argument("--compare", default=None, metavar="FILE",
+                   help="another line list (e.g. LINELIST.bak): its regions that are not "
+                        "active in LINELIST are drawn as removed (grey, hatched)")
     p.add_argument("--xlim", type=float, nargs=2, default=None,
                    metavar=("LO", "HI"), help="initial wavelength range, nm")
     return p
@@ -1725,8 +1750,30 @@ def main(argv=None):
         if path:
             excl = [n for item in args.vald_exclude for n in item.split(",") if n.strip()]
             vald = dict(path=path, rv=rv, depth=args.vald_depth, exclude=excl)
+    dv = 0.0
+    if fit is not None:
+        folder = args.fit if os.path.isdir(args.fit) else os.path.dirname(args.fit) or "."
+        dv = asap_widening(folder)
+        if dv is None:
+            print("no vsini / vmac in %s/config_copy.ini: regions drawn as in the file" % folder)
+            dv = 0.0
+        else:
+            print("regions drawn widened by %.2f km/s on each side, as in ASAP "
+                  "(max(0, vsini + 2 vmac - 5) of config_copy.ini)" % dv)
     ed = Editor(ll, orders, args.out, args.width, xlim=args.xlim, fit=fit,
-                tell=tell, vald=vald, vstep=args.vstep)
+                tell=tell, vald=vald, vstep=args.vstep, dv=dv)
+    if args.compare:                            # regions of the other list missing here
+        active = {(round(r.lo, 6), round(r.hi, 6)) for r in ll.regions}
+        removed = [r for r in LineList(args.compare).regions
+                   if (round(r.lo, 6), round(r.hi, 6)) not in active]
+        for r in removed:
+            lo, hi = widened(r.lo, r.hi, dv)
+            ed.ax.add_patch(ed._Rectangle((lo, 0), hi - lo, 1, transform=ed.tr,
+                                          fc="0.5", ec="0.3", alpha=0.35, hatch="//", lw=0))
+            ed.ax.text(0.5 * (r.lo + r.hi), 0.5, "removed", transform=ed.tr, rotation=90,
+                       ha="center", va="center", fontsize=7, color="0.3", clip_on=True)
+        print("%d region(s) of %s are not in %s (grey, hatched)"
+              % (len(removed), args.compare, args.linelist))
     plt.show()
 
 
