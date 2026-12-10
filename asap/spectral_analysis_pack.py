@@ -40,27 +40,33 @@ def wrap_function_fine_linear_4d(teff,logg, mh, alpha, teffs, loggs, mhs, alphas
 
     # teff,logg, mh, teffs, loggs, mhs, spectra = arguments
     ## What are the closest coeffs?
-    if teff<teffs[0]: ## Allow extrapolation on the fly
+    ## Teff: linear extrapolation below the lowest AND above the highest node
+    nt = len(teffs)
+    if nt == 1:
+        idx_tlow = 0
+        idx_thigh = 0
+    elif teff < teffs[0]:          ## below the grid: two lowest nodes
         idx_tlow = 0
         idx_thigh = 1
+    elif teff > teffs[nt-1]:       ## above the grid: two highest nodes
+        idx_tlow = nt - 2
+        idx_thigh = nt - 1
     else:
         idx_tlow = np.where(teffs <= teff)[0][-1]
         idx_thigh = np.where(teffs >= teff)[0][0]
 #
     if logg<loggs[0]: ## Allow extrapolation on the fly
         idx_llow = 0
-        idx_lhigh = 1
+        idx_lhigh = min(1, len(loggs) - 1)
     else:
         idx_llow = np.where(loggs <= logg)[0][-1]
         idx_lhigh = np.where(loggs >= logg)[0][0]
 #
-    # idx_llow = np.where(loggs <= logg)[0][-1]
-    # idx_lhigh = np.where(loggs >= logg)[0][0]
     idx_mlow = np.where(mhs <= mh)[0][-1]
     idx_mhigh = np.where(mhs >= mh)[0][0]
     if alpha<alphas[0]: ## This should allow to extrapolate on the fly
         idx_alow = 0
-        idx_alow = 1
+        idx_ahigh = min(1, len(alphas) - 1)
     else:
         idx_alow = np.where(alphas <= alpha)[0][-1]
         idx_ahigh = np.where(alphas >= alpha)[0][0]

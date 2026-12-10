@@ -307,6 +307,7 @@ class SpectralAnalysis:
         ## Normalization factor used to in lnlike
         self.renorm = False
         self.normFactor = None
+        self.teffExtrapUp = 200.   # K allowed above the highest Teff node
         self.coeffs = np.zeros(len(self.bs)); self.coeffs[0] = 1
         ## Atmospheric parameters
         self.fitTeff    = True
@@ -1635,6 +1636,19 @@ class SpectralAnalysis:
         ## Increase the window length based on the estimated vsini
         # if self.vsini>10:
         windowlength = 200
+
+        ####################################################################################
+        ## Trying to define a window length based on the projected rotational velocity
+        C_KMS = 299792.458
+        MIN_WINDOW = 200    # minimum window, pixels
+        K_LINE = 10.        # window = at least K_LINE full line widths
+
+        w = med_wvl[-1]
+        dv_pix = C_KMS * np.median(np.diff(w) / w[1:])     # km/s per pixel, from the data itself
+        line_width = 2 * self.vsini + self.vinstru          # full width of a broadened line, km/s
+        windowlength = max(MIN_WINDOW, int(round(K_LINE * line_width / dv_pix)))
+        ####################################################################################
+
 
         ## If we have a large shift we should review the orders selection to 
         ## identify the best region.
@@ -3358,19 +3372,19 @@ class SpectralAnalysis:
 
         for i in range(self.d5):
             try:
-                # _, s = wrap_function_fine_linear_4d(
-                #                                     T, L, M, A,
-                #                                     teffs, loggs, mhs, alphas,
-                #                                     grid_n[i], 
-                #                                     function=self.interpFunc)
-                ## MODE defines if linear or log: This function is a little 
-                ## faster than the previous one. It will allow for better 
-                ## integration in a full cython logic.
-                _, s = wrap_interpolate_4d_c(
+                _, s = wrap_function_fine_linear_4d(
                                                     T, L, M, A,
                                                     teffs, loggs, mhs, alphas,
                                                     grid_n[i], 
-                                                    0)
+                                                    function=self.interpFunc)
+                ## MODE defines if linear or log: This function is a little 
+                ## faster than the previous one. It will allow for better 
+                ## integration in a full cython logic.
+                # _, s = wrap_interpolate_4d_c(
+                #                                     T, L, M, A,
+                #                                     teffs, loggs, mhs, alphas,
+                #                                     grid_n[i], 
+                #                                     0)
                 # s = grid_n[i][0,0,0,0]
             except:
                 raise Exception("Interpolation failed for parameters: {} {} {} {} {}".format(T, L, M , A, self.bs[i]))
@@ -4023,10 +4037,12 @@ class SpectralAnalysis:
         #     coeffs[0] = -np.inf
 
         ## Priors on the atmospheric parameters (inf if too far from grid)
-        if (_T<self.teffs[0]-200) | (_T>self.teffs[-1]):
+        # if (_T<self.teffs[0]-200) | (_T>self.teffs[-1]):
+        if (_T<self.teffs[0]-200) | (_T>self.teffs[-1]+self.teffExtrapUp):
             return -np.inf
         if _T2 is not None:
-            if (_T2<self.teffs[0]-200) | (_T2>self.teffs[-1]):
+            # if (_T2<self.teffs[0]-200) | (_T2>self.teffs[-1]):
+            if (_T2<self.teffs[0]-200) | (_T2>self.teffs[-1]+self.teffExtrapUp):
                 return -np.inf
         if (_L<self.loggs[0]-0.5) | (_L>self.loggs[-1]): ## Extrapolate down 0.5 dex.
             return -np.inf
@@ -4259,7 +4275,7 @@ class SpectralAnalysis:
         if _L < self.loggs[0]: _L = self.loggs[0]+0.01
         if _M < self.mhs[0]: _M = self.mhs[0]+0.01
         if _A < self.alphas[0]: _A = self.alphas[0]+0.01
-        if _T > self.teffs[-1]: _T = self.teffs[-1]-5
+        # if _T > self.teffs[-1]: _T = self.teffs[-1]-5
         if _L > self.loggs[-1]: _L = self.loggs[-1]-0.01
         if _M > self.mhs[-1]: _M = self.mhs[-1]-0.01
         if _A > self.alphas[-1]: _A = self.alphas[-1]-0.01
