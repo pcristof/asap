@@ -1,1057 +1,551 @@
-def main():
-    '''This part of the program aims at using exactly the tools of ASAP, to make a figure with buttons,
-    so that one can interactively fit the spectrum.'''
+"""Interactive view of an ASAP fit (entry point: asap.interactive).
 
+Usage:  asap.interactive [OUTPUT_DIR] [--grid PATH] [--data PATH]
+                         [--vald FILE | --no-vald] [--vald-depth D]
+
+OUTPUT_DIR is the output folder of one run (output_<star>/, default: the current
+folder). The script rebuilds the model with the tools of ASAP
+(SpectralAnalysis.gen_spec) and lets you change its parameters by hand. It writes
+nothing.
+
+Inputs
+  OUTPUT_DIR/config_copy.ini   settings of the run (grid, broadening, ...).
+  OUTPUT_DIR/results.txt       starting parameters (Teff, log g, [M/H], [a/Fe],
+                               vb, v sin i, zeta_RT, RV, guessed RV, magnetic
+                               components and filling factors, veiling), the
+                               observation file and the line list of the run.
+  OUTPUT_DIR/fit-data.fits     optional: the saved best fit, drawn dashed.
+Relative paths in these files are taken relative to the folder containing
+OUTPUT_DIR (the folder the run was started from).
+
+Run done on another machine (e.g. a cluster): --grid gives the grid folder and
+--data the folder of the observation files (the file name of results.txt is
+looked for in it). config_copy.ini is read from a copy in a temporary folder,
+deleted at once, with these two paths; a normFactorFile that does not exist here
+is replaced by ASAP's default, so that ASAP does not try to create it.
+
+The observation is shifted by the guessed RV of results.txt (no new RV guess), so
+the spectrum and the model are those of the run.
+
+Figure 1 (one region at a time)
+  top     data (all pixels grey, fitted pixels black), model (red), saved best
+          fit (blue dashed), VALD lines (ticks with labels)
+  bottom  residuals data - model (all pixels grey, fitted pixels black)
+  left    Teff, log g, [M/H], [a/Fe], v sin i, zeta_RT, RV: type a value and press
+          Enter, or use - / +; veiling per band; second temperature and its
+          filling factor (the second temperature is used only once you move
+          its slider)
+  right   one slider per magnetic component; the 0 kG factor is 1 - sum of the
+          others (shown in red if the sum exceeds 1); <B> = sum f_i B_i
+  buttons Reset (all values back to results.txt), ReLim, << >> (also the left /
+          right arrow keys)
+Figure 2 (whole spectrum): data, fitted pixels and model for all regions (current
+  region shaded), and reduced chi2 per region (grey: start; blue: current).
+
+chi2_r = sum(((data - model) / error)**2) / N over the fitted pixels, with the
+errors of the observation (not rescaled); the value divided by the norm_factor
+of results.txt (errors rescaled as in the run) is also shown.
+"""
+import argparse
+import os
+
+import numpy as np
+
+# ------------------------------------------------------------------ settings
+STEPS = {"teff": 5., "logg": 0.05, "mh": 0.05, "alpha": 0.05,
+         "vsini": 0.05, "vmac": 0.05, "rv": 0.05}     # - / + steps
+VEIL_RANGE = (-4., 5.)        # veiling slider range
+VALD_DEPTH = 0.1              # default minimum depth of the VALD lines shown
+VALD_NLABELS = 30             # at most this many labels per region (deepest first)
+REQUIRED_KEYS = ["star", "input_filename", "input_lineListFile", "teff", "logg", "mh",
+                 "afe", "vb", "vsini", "vmac", "rv", "guess_rv", "mag_components",
+                 "mag_ff", "veiling_bands", "veiling", "norm_factor"]
+# ---------------------------------------------------------------------------
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(description="Interactive view of an ASAP fit.")
+    ap.add_argument("outdir", nargs="?", default=".", help="output folder of the run")
+    ap.add_argument("--grid", help="path to the grid (overrides config_copy.ini)")
+    ap.add_argument("--data", help="folder of the observation files "
+                    "(overrides the folder of results.txt)")
+    ap.add_argument("--vald", help="VALD file for line identification "
+                    "(default: the asap/support_data file closest in Teff)")
+    ap.add_argument("--no-vald", action="store_true", help="no line identification")
+    ap.add_argument("--vald-depth", type=float, default=VALD_DEPTH,
+                    help="minimum depth of the VALD lines shown")
+    return ap.parse_args()
+
+
+def resolve(path, base):
+    """Absolute path; a relative path is taken relative to `base`."""
+    path = os.path.expanduser(path)
+    return path if os.path.isabs(path) else os.path.normpath(os.path.join(base, path))
+
+
+def local_config(config, base, grid, data, tmpdir):
+    """Copy of `config` in `tmpdir`, with pathToGrid and pathToData replaced by
+    `grid` and `data` when given, and a missing normFactorFile set to none."""
+    from configparser import RawConfigParser
+    cp = RawConfigParser()
+    cp.optionxform = str                       # keep the case of the keys
+    cp.read(config)
+    if cp.has_section("PATHS"):
+        for key, val in cp.items("PATHS"):
+            k = key.lower()
+            if k == "pathtogrid" and grid is not None:
+                cp.set("PATHS", key, grid)
+            elif k == "pathtodata" and data is not None:
+                cp.set("PATHS", key, data)
+            elif k == "normfactorfile":
+                v = val.strip()
+                if v and "none" not in v.lower() and not os.path.isfile(resolve(v, base)):
+                    print(f"normFactorFile {v} not found here: using ASAP's default")
+                    cp.set("PATHS", key, "none")
+    out = os.path.join(tmpdir, "config_copy.ini")
+    with open(out, "w") as f:
+        cp.write(f)
+    return out
+
+
+def load_run(outdir, grid=None, data=None):
+    """SpectralAnalysis object set up as in the run, the results.txt dictionary
+    and the saved best fit (dict or None)."""
     from asap.SpectralAnalysis import SpectralAnalysis
-    import numpy as np
+    from asap.reader import read_res_v2
 
-    import os
-    import argparse ## To read optional arguments
-    from numpy.linalg import svd
-    import numpy as np
-    import matplotlib.pyplot as plt
-    from asap.reader import read_res, read_res_v2
-    from asap import analysis_tools as tls
-    from asap import vald_tools
+    outdir = os.path.abspath(outdir)
+    rundir = os.path.dirname(outdir)
+    for f in ("config_copy.ini", "results.txt"):
+        if not os.path.isfile(os.path.join(outdir, f)):
+            raise SystemExit(f"{f} not found in {outdir}")
+    res = read_res_v2(os.path.join(outdir, "results.txt"))
+    missing = [k for k in REQUIRED_KEYS if k not in res]
+    if missing:
+        raise SystemExit("results.txt lacks: " + ", ".join(missing))
 
-    parser = argparse.ArgumentParser()
-    parser.add_argument("indir", type=str, help="Input grid directory")
-    parser.add_argument("-o", "--output", type=str, default='./pca_grid/')
-    parser.add_argument("-t", "--tol", type=float, default=0.001)
-    parser.add_argument("-d", "--debug", action='store_true')
-    parser.add_argument("-f", "--fit", action='store_true')
-    # parser.add_argument("-m", "--mpi", type=bool, default=False)
-    # parser.add_argument("-p", "--profile", type=bool, default=False)
-    # parser.add_argument("-d", "--dynesty", type=bool, default=False)
-    parser.add_argument("-w", "--overwrite", action='store_true')
-
-    args = parser.parse_args()
-
-    ###############################################################
-    ###############################################################
-
-    ## Go to the indir directory:
-    # os.chdir(args.indir)
-    if (args.indir=='.') | (args.indir=='./'):
-        args.indir = os.getcwd()
-    if args.indir[-1]!='/': args.indir+='/'
-
-    ## Read the config_interative file
-    ## Is there an interactive config file in the current directory?
-    readInteractiveConfig = False
-    pathInterativeConfig = args.indir
-    if os.path.isfile(args.indir+'interactive_config.ini'):
-        readInteractiveConfig = True
-    elif os.path.isfile(args.indir+'../interactive_config.ini'):
-        readInteractiveConfig = True
-        pathInterativeConfig=args.indir+'../'
-
-    if readInteractiveConfig:
-        from configparser import ConfigParser, ExtendedInterpolation
-        config = ConfigParser(interpolation=ExtendedInterpolation())
-        config.read(pathInterativeConfig+'interactive_config.ini')
-        pathtogrid_modified  = config['PATHS']['pathToGrid']
-    else:
-        pathtogrid_modified = None
-
-    interactiveReadConfig = False
-    if pathtogrid_modified is None:
-        interactiveReadConfig = True
-
-    ## We need to read the config file:
+    # relative paths of the config are relative to the folder of the run
+    import tempfile
+    grid = None if grid is None else os.path.abspath(os.path.expanduser(grid))
+    data = None if data is None else os.path.abspath(os.path.expanduser(data))
+    os.chdir(rundir)
     SA = SpectralAnalysis()
-    SA.read_config(args.indir+'config_copy.ini', 
-                   interactive=interactiveReadConfig, safe=False)
-    ## Bypass the path to grid if already provided in a previous run
-    if pathtogrid_modified is not None:
-        print(f'Setting pathtogrid to {pathtogrid_modified} '
-              +'as requested with interactive_config.ini')
-        SA.set_pathtogrid(pathtogrid_modified)
-
-    ## IF we have a relative path in the config file, we need to append ../
-    # if (SA.pathtodata[0]!='/') & (SA.pathtodata[0]!='~'): 
-    #     SA.pathtodata='../'+SA.pathtodata
-    # if (SA.pathtogrid[0]!='/') & (SA.pathtogrid[0]!='~'): 
-    #     SA.pathtogrid='../'+SA.pathtogrid
-    if SA.pathtodata[-1]!='/': SA.pathtodata+='/'
-    if SA.pathtogrid[-1]!='/': SA.pathtogrid+='/'
-    # if (SA.linelist[0]!='/') & (SA.linelist[0]!='~'): 
-    #     SA.linelist = '../' +  SA.linelist
-    if not os.path.isfile(SA.linelist):
-        SA.linelist = '../' +  SA.linelist
-    if not os.path.isfile(SA.linelist):
-        raise Exception('line list not found')
-
-    ## Now store the new path to grid if the user changed it.
-    if pathtogrid_modified is None:
-        with open('interactive_config.ini', 'w') as f:
-            f.write(f'[PATHS]\npathToGrid = {SA.pathtogrid}')
-
-    ## In the future the name of the star should be stored in the results file.
-    ## For now I need to guess it.
-    if args.indir[-1]=='/': args.indir = args.indir[:-1]
-    star = args.indir.split('/')[-1].replace('output_', '')
-    if args.indir[-1]!='/': args.indir+='/'
-    ## Check if the file exists:
-    FileNotFound = False
-    if not os.path.isfile(SA.pathtodata+star+'.fits'):
-        if not os.path.isfile(SA.pathtodata+star+'_templates.fits'):
-            # raise Exception('Cannot find input observation file.')  
-            FileNotFound = True    
-    if FileNotFound:
-        SA.pathtodata='../'+SA.pathtodata     
-        if not os.path.isfile(SA.pathtodata+star+'.fits'):
-            if not os.path.isfile(SA.pathtodata+star+'_templates.fits'):
-                raise Exception('Cannot find input observation file.')      
-
-    ## Observation file
-    infile = SA.pathtodata + "{}.fits".format(star)
-    infile2 = SA.pathtodata + "{}_templates.fits".format(star)
-    fileFound = False
-    if os.path.isfile(infile):
-        print(f"File found: {infile}")
-        fileFound = True
-    if os.path.isfile(infile2):
-        print(f"File found: {infile2} -- using this one")
-        infile3 = infile2
-        infile = infile2
-        infile2 = infile3
-        fileFound = True
-    if not fileFound:
-        raise Exception(f'Template file {infile} or {infile2} not found')
-
-    SA.set_star(star) ## Dummy variable to identify the star
-
-    region_file = SA.linelist
-    med_wvl, med_spectrum, med_err, berv = SA.load_obs(infile)
-    obs_wvl, obs_flux, obs_err, nan_mask, regions = SA.create_regions(
-                                                        region_file, med_wvl,
-                                                        med_spectrum, med_err, 
-                                                        berv)
-    nwvls, grid_n, teffs, loggs, mhs, alphas = SA.load_grid(SA.pathtogrid, regions)
-
-    ## Cool. But now I need to read the results file:
-    # results = read_res(args.indir+'results_raw.txt')
-    results = read_res_v2(args.indir+'results.txt')
-    # SA.init_from_results(args.indir+'results.txt') ## New version
-    SA.set_from_file(args.indir+'results_raw.txt')
-
-    ## Load the fit-data.fits file if available
-    if os.path.isfile(args.indir+'fit-data.fits'):
-        from astropy.io import fits
-        with fits.open(args.indir+'fit-data.fits') as hdu:
-            wvl = hdu['WVL'].data
-            flx = hdu['FLUX'].data
-            err = hdu['ERROR'].data
-            flx_fit = hdu['FLUXFIT'].data
-            fit = hdu['FIT'].data
-            fitnomag = hdu['FITNOMAG'].data
-            idxtofit = tuple(hdu['IDXTOFIT'].data)
-            fit_data = {'wvl': wvl, 'flx': flx, 'err': err,
-                        'flx_fit': flx_fit, 'fit': fit, 'fitnomag': fitnomag,
-                        'idxtofit': idxtofit}
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = local_config(os.path.join(outdir, "config_copy.ini"), rundir, grid, data, tmp)
+        SA.read_config(cfg, interactive=False, safe=False)
+    gridpath = grid if grid is not None else resolve(res.get(
+        "input_pathToGrid", getattr(SA, "pathtogrid", "")), rundir)
+    if not os.path.isdir(gridpath):
+        raise SystemExit(f"Grid not found: {gridpath}  (use --grid PATH)")
+    SA.set_pathtogrid(gridpath if gridpath.endswith("/") else gridpath + "/")
+    linelist = resolve(res["input_lineListFile"], rundir)
+    if data is not None:
+        obsfile = os.path.join(data, os.path.basename(res["input_filename"]))
     else:
-        args.fit = False
+        obsfile = resolve(res["input_filename"], rundir)
+    for f in (linelist, obsfile):
+        if not os.path.isfile(f):
+            raise SystemExit(f"File not found: {f}"
+                             + ("  (use --data PATH)" if f == obsfile else ""))
+    SA.set_linelist(linelist)
+    SA.set_star(res["star"])
+
+    # observation in the frame of the run: guessed RV of results.txt, no new guess
+    SA.set_guessRV(False)
+    SA.set_guessed_rv(res["guess_rv"])
+    med_wvl, med_spectrum, med_err, berv = SA.load_obs(obsfile)
+    _, _, _, _, regions = SA.create_regions(linelist, med_wvl, med_spectrum, med_err, berv)
+    SA.load_grid(SA.pathtogrid, regions)
+
+    fit_data = None
+    fd = os.path.join(outdir, "fit-data.fits")
+    if os.path.isfile(fd):
+        from astropy.io import fits
+        with fits.open(fd) as h:
+            fit_data = {"wvl": np.array(h["WVL"].data, float),
+                        "fit": np.array(h["FIT"].data, float)}
+    return SA, res, fit_data
 
 
-    ## Choose a VALD line list to use to identify the lines.
-    vald_files_path = '/Users/pcristofari/Data/line-lists/vald-linelists/vald-nohf/'
-    vald_files = [vald_files_path+'3500_5.0_9000_15000_ths0.01_nohf.vald',  
-                vald_files_path+'3500_5.0_15000_20000_ths0.01_nohf.vald', 
-                vald_files_path+'3500_5.0_20000_25000_ths0.01_nohf.vald', ]
-    vald_data_list = vald_tools.read_vald(vald_files)
+def results_state(res):
+    """Starting values of the adjustable parameters, from results.txt."""
+    return {"teff": res["teff"], "logg": res["logg"], "mh": res["mh"],
+            "alpha": res["afe"], "vb": res["vb"], "vsini": res["vsini"],
+            "vmac": res["vmac"], "rv": res["rv"],
+            "bs": np.asarray(res["mag_components"], float),
+            "coeffs": np.asarray(res["mag_ff"], float),
+            "veilingBands": res["veiling_bands"],
+            "veilingFac": np.asarray(res["veiling"], float)}
 
 
-    vald_data = {}
-    for listnb in range(0,1):
-        _wvl = []; _elements = []; _depth = [];
-        for i in range(len(vald_data_list[listnb])):
-            _wvl.append(tls.convert_lambda_in_vacuum(float(vald_data_list[listnb][i]['wvl'])))
-            _elements.append(vald_data_list[listnb][i]['spec_ion'].split()[0].replace("'", ""))
-            _depth.append(float(vald_data_list[listnb][i]['depth']))
-        vald_data['wvl'] = np.array(_wvl)
-        vald_data['elements'] = np.array(_elements)
-        vald_data['depth'] = np.array(_depth)
-        # vald_data['wvl'] = np.array([tls.convert_lambda_in_vacuum(float(vald_data_list[listnb][i]['wvl'])) for i in range(len(vald_data_list[listnb]))])
-        # vald_data['elements'] = np.array([vald_data_list[listnb][i]['spec_ion'].split()[0].replace("'", "") for i in range(len(vald_data_list[listnb]))])
-        # vald_data['depth'] = np.array([float(vald_data_list[listnb][i]['depth']) for i in range(len(vald_data_list[listnb]))])
-
-    fit = SA.gen_spec(SA.obs_wvl, SA.obs_flux, SA.obs_err, 
-                        SA.nan_mask, SA.nwvls, SA.grid_n, 
-                        SA.coeffs, SA._T, SA._L, SA._M, SA._A,
-                        SA.teffs, SA.loggs, SA.mhs, SA.alphas, SA.vb,
-                        SA.rv, SA.vsini, SA.vmac, SA.veilingFacToFit, SA._T2, SA.fillTeffs)
+def apply_state(SA, st):
+    SA.set_teff(st["teff"]); SA.set_logg(st["logg"])
+    SA.set_mh(st["mh"]); SA.set_alpha(st["alpha"])
+    SA.set_vb(st["vb"]); SA.set_vsini(st["vsini"])
+    SA.set_vmac(st["vmac"]); SA.set_rv(st["rv"])
+    if len(SA.bs) != len(st["bs"]) or not np.allclose(SA.bs, st["bs"]):
+        raise SystemExit("Magnetic components of results.txt (%s) differ from those of the "
+                         "run setup (%s)." % (st["bs"], SA.bs))
+    SA.coeffs = np.array(st["coeffs"])         # as saved, incl. the 0 kG component
+    SA.set_veilingBands(st["veilingBands"])
+    SA.set_veilingFac(np.array(st["veilingFac"]))
+    SA.set_fitBands(SA.fitBands)               # recompute veilingFacToFit
 
 
-    import matplotlib.pyplot as plt
-    from matplotlib.widgets import Button, Slider, TextBox
+def load_vald(path, wmin_a, wmax_a, teff):
+    """VALD lines in [wmin_a, wmax_a] (Angstrom, vacuum): wavelengths, depths,
+    species, or None. The file is `path`, or the asap/support_data file closest
+    in Teff."""
+    from asap.line_list_editor import read_vald_file, vald_files
+    if path is None:
+        files = vald_files()
+        if not files:
+            print("No VALD file found in asap/support_data: no line identification.")
+            return None
+        path = files[min(files, key=lambda t: abs(t - teff))]
+    print(f"VALD lines from {path}")
+    w, dep, sp = read_vald_file(path, wmin_a / 10. - 1., wmax_a / 10. + 1.)
+    return w * 10., dep, sp
 
-    SA.valdplots = []
-    SA.valdlabels = []
 
-    print('Initialization from configuration file complete.')
-    ###############################################################
-    ###############################################################
+class Viewer:
+    def __init__(self, SA, res, fit_data, vald, vald_depth):
+        import matplotlib.pyplot as plt
+        from asap import analysis_tools as tls
+        self.plt, self.tls = plt, tls
+        self.SA, self.res, self.fit_data = SA, res, fit_data
+        self.vald, self.vald_depth = vald, vald_depth
+        self.normfac = float(res["norm_factor"])
+        self.state0 = results_state(res)
+        apply_state(SA, self.state0)
+        if SA.bs[0] != 0:
+            raise SystemExit("The first magnetic component is not 0 kG: not supported.")
+        self.T2_0 = SA._T2
+        self.fill0 = np.array(SA.fillTeffs, float)
+        self.region = 0
+        self.nreg = len(SA.obs_wvl)
+        self.vald_artists = []
+        idx = SA.IDXTOFIT
+        self.fitted = np.zeros(np.shape(SA.obs_flux), bool)
+        self.fitted[idx] = True
+        self.model = self.gen()
+        self.chi2_0 = self.chi2_regions(self.model)
+        self.build()
+        self.replot(rescale=True)
 
-    # SA.set_from_file(results_file)
-    SA.region = 0 ## This is just an iterator for the interactive plot
-    SA.depthThreshold = 0.1 ## This is a threshold for the identification of lines from VALD
-    if SA._T2 is None:
-        SA._T2 = SA._T ## Otherwise the slider will have a problem with the initial point
+    # ------------------------------------------------------------ model
+    def gen(self):
+        SA = self.SA
+        return np.asarray(SA.gen_spec(SA.obs_wvl, SA.obs_flux, SA.obs_err, SA.nan_mask,
+                                      SA.nwvls, SA.grid_n, SA.coeffs, SA._T, SA._L, SA._M,
+                                      SA._A, SA.teffs, SA.loggs, SA.mhs, SA.alphas, SA.vb,
+                                      SA.rv, SA.vsini, SA.vmac, SA.veilingFacToFit,
+                                      SA._T2, SA.fillTeffs), float)
 
-    # SA._T = 4000; SA._L = 4.2; SA._M = 0.; SA._A = 0. 
+    def chi2_terms(self, model):
+        SA = self.SA
+        z = ((np.asarray(SA.obs_flux, float) - model) / np.asarray(SA.obs_err, float)) ** 2
+        return np.where(self.fitted & np.isfinite(z), z, np.nan)
 
-    # SA.coeffs = [0.13, 0.31, 0.40, 0.03, 0.07, 0.06]
-    # SA.veilingFac = [0.02, 0.44, 0.41, 0.03, 0.04, 0.05]
+    def chi2_regions(self, model):
+        z = self.chi2_terms(model)
+        n = np.sum(np.isfinite(z), axis=1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return np.nansum(z, axis=1) / n
 
-    fit = SA.gen_spec(SA.obs_wvl, SA.obs_flux, SA.obs_err, 
-                        SA.nan_mask, SA.nwvls, SA.grid_n, 
-                        SA.coeffs, SA._T, SA._L, SA._M, SA._A,
-                        SA.teffs, SA.loggs, SA.mhs, SA.alphas, SA.vb,
-                        SA.rv, SA.vsini, SA.vmac, SA.veilingFacToFit, SA._T2, SA.fillTeffs)
-    # for r in range(len(fit)):
-    #     fit[r][:-1] = np.diff(fit[r])/fit[r][:-1]+1
-    import matplotlib.pyplot as plt
-    from matplotlib.widgets import Button, Slider, TextBox
+    def chi2_total(self, model):
+        z = self.chi2_terms(model)
+        return np.nansum(z) / np.sum(np.isfinite(z))
 
-    def replot(rescale=False):
-        # global valdplots
-        # global valdlabels
-        valdplots = SA.valdplots
-        valdlabels = SA.valdlabels
-        # print(SA._T, SA._L, SA._M, SA.vsini, SA.vmac)
-        newefit = SA.gen_spec(SA.obs_wvl, SA.obs_flux, SA.obs_err, 
-                    SA.nan_mask, SA.nwvls, SA.grid_n, 
-                    SA.coeffs, SA._T, SA._L, SA._M, SA._A,
-                    SA.teffs, SA.loggs, SA.mhs, SA.alphas, SA.vb,
-                    SA.rv, SA.vsini, SA.vmac, SA.veilingFacToFit, SA._T2, SA.fillTeffs)
-        # for r in range(len(newefit)):
-        #     newefit[r][:-1] = np.diff(newefit[r])/newefit[r][:-1]+1
-        #
-        newefit[:, :10] = np.nan
-        newefit[:, -10:] = np.nan
-        line.set_xdata(SA.obs_wvl[SA.region])
-        line.set_ydata(newefit[SA.region])
-        dataline.set_xdata(SA.obs_wvl[SA.region])
-        dataline.set_ydata(SA.obs_flux[SA.region])
-        for _i in range(len(fit_data['wvl'])):
-            if (fit_data['wvl'][_i][0]>=SA.obs_wvl[SA.region][0]) \
-                & (fit_data['wvl'][_i][-1]<=SA.obs_wvl[SA.region][-1]):
-                dataline_fit_data.set_xdata(fit_data['wvl'][_i])
-                dataline_fit_data.set_ydata(fit_data['fit'][_i])
-                break
-        resline.set_xdata(SA.obs_wvl[SA.region])
-        resline_all.set_xdata(SA.obs_wvl[SA.region])
-        resline_all.set_ydata(SA.obs_flux[SA.region]-newefit[SA.region])
-        resline.set_ydata(SA.obs_flux_tofit[SA.region]-newefit[SA.region])
-        ## Compute the chi2 for that specific region
-        ones = np.ones(SA.obs_flux_tofit[SA.region].shape)
-        count = np.sum(ones[~np.isnan(SA.obs_flux_tofit[SA.region])])
-        _chi2 = np.nansum((SA.obs_flux_tofit[SA.region]-newefit[SA.region])/SA.obs_err[SA.region])**2/count
-        ax.set_title(r"$\chi^2_r=$ {:0.4f}".format(_chi2))
-        # ax2.autoscale()
-        #
-        ## Replot the vald lines:
-        ## Plot the VALD lines
-        _idx = np.where((vald_data['wvl']>SA.obs_wvl[SA.region][0]) 
-                        & (vald_data['wvl']<SA.obs_wvl[SA.region][-1])
-                        & (vald_data['depth']>SA.depthThreshold))
-        # for vald_plot in valdplots:
-        #     vald_plot.axes.cla()    
-        # valdplots = []
-        # if len(vald_data['wvl'][_idx])<len(valdplots):
-        ## FOR NOW I AM TURNING OFF THE LINES THAT ARE MESSING UP INTERACTIVE
-        ## TODO: FIX THIS
-        # try:
-        #     if len(vald_data['wvl'][_idx])>len(valdplots):
-        #         for i in range(len(valdplots)):
-        #             valdplots[i].set_xdata(vald_data['wvl'][_idx][i])
-        #             _min_y, _max_y = ax.get_ylim()
-        #             _span = _max_y - _min_y
-        #             valdlabels[i].set_position((vald_data['wvl'][_idx][i], _max_y+0.05*_span))
-        #             valdlabels[i].set_text(vald_data['elements'][_idx][i])
-        #         for i in range(len(valdplots), len(vald_data['wvl'][_idx])-1):
-        #             vald_plot = ax.axvline(vald_data['wvl'][_idx][i])
-        #             _min_y, _max_y = ax.get_ylim()
-        #             _span = _max_y - _min_y
-        #             vald_label = ax.text(vald_data['wvl'][_idx][i], _max_y+0.05*_span, vald_data['elements'][_idx][i])
-        #             valdplots.append(vald_plot)
-        #             valdlabels.append(vald_label)
-        #     if len(vald_data['wvl'][_idx])<len(valdplots):
-        #         for i in range(len(vald_data['wvl'][_idx])):
-        #             valdplots[i].set_xdata(vald_data['wvl'][_idx][i])
-        #             _min_y, _max_y = ax.get_ylim()
-        #             _span = _max_y - _min_y
-        #             valdlabels[i].set_position((vald_data['wvl'][_idx][i], _max_y+0.05*_span))
-        #             valdlabels[i].set_text(vald_data['elements'][_idx][i])
-        #             # valdplots.append(vald_plot)
-        #         for i in range(len(vald_data['wvl'][_idx]), len(valdplots)):
-        #             valdplots[i].set_xdata(None)
-        #             valdlabels[i].set_text(None)
-        #             valdlabels[i].set_position((None, None))
-        #     if len(vald_data['wvl'][_idx])==len(valdplots):
-        #         for i in range(len(valdplots)):
-        #             valdplots[i].set_xdata(vald_data['wvl'][_idx][i])
-        #             _min_y, _max_y = ax.get_ylim()
-        #             _span = _max_y - _min_y
-        #             valdlabels[i].set_position((vald_data['wvl'][_idx][i], _max_y+0.05*_span))
-        #             valdlabels[i].set_text(vald_data['elements'][_idx][i])
-        # except:
-        #     from IPython import embed; embed()
-        ##
+    # ------------------------------------------------------------ figure
+    def build(self):
+        plt = self.plt
+        from matplotlib.widgets import Button, Slider, TextBox
+        SA = self.SA
+
+        # figure 2: whole spectrum
+        self.fig2, (self.ax21, self.ax22) = plt.subplots(2, 1, figsize=(12.8, 4.8), sharex=True)
+        w, d = self.concat(SA.obs_wvl), self.concat(SA.obs_flux)
+        self.ax21.plot(w, d, "-", color="0.6", lw=1)
+        self.l21_fit, = self.ax21.plot(w, self.concat(np.where(self.fitted, SA.obs_flux, np.nan)),
+                                       "-", color="k", lw=1)
+        self.l21_mod, = self.ax21.plot(w, self.concat(self.model), "-", color="r", lw=1)
+        self.wmid = np.array([np.nanmean(x) for x in SA.obs_wvl])
+        self.ax22.plot(self.wmid, self.chi2_0, "o", color="0.6", label="start")
+        self.l22, = self.ax22.plot(self.wmid, self.chi2_0, "o", color="C0", label="current")
+        self.ax22.set_ylabel(r"$\chi^2_r$ per region")
+        self.ax22.set_xlabel("Wavelength (Å)")
+        self.ax22.legend(fontsize=8)
+        self.span2 = None
+
+        # figure 1: one region
+        self.fig, (self.ax, self.ax2) = plt.subplots(2, 1, figsize=(12.8, 6.0), sharex=True,
+                                                     gridspec_kw={"height_ratios": [3, 1]})
+        self.fig.subplots_adjust(left=0.24, right=0.80, bottom=0.08, top=0.88, hspace=0.05)
+        self.l_all, = self.ax.plot([], [], "-", color="0.6", lw=1.5, label="data")
+        self.l_fit, = self.ax.plot([], [], "-", color="k", lw=1.5, label="fitted pixels")
+        self.l_mod, = self.ax.plot([], [], "-", color="r", lw=1.5, label="model")
+        self.l_best, = self.ax.plot([], [], "--", color="C0", lw=1.2, label="saved best fit")
+        self.r_all, = self.ax2.plot([], [], "-", color="0.6", lw=1)
+        self.r_fit, = self.ax2.plot([], [], "-", color="k", lw=1)
+        self.ax2.axhline(0, color="r", lw=0.8)
+        self.ax.legend(fontsize=8, loc="lower left")
+        self.ax2.set_xlabel("Wavelength (Å)")
+        self.ax2.set_ylabel("Res.")
+
+        # left: atmospheric and broadening parameters
+        self.boxes = {}
+        specs = [("teff", r"$T_{\rm eff}$"), ("logg", r"$\log g$"), ("mh", r"[M/H]"),
+                 ("alpha", r"[$\alpha$/Fe]"), ("vsini", r"$v\sin i$"),
+                 ("vmac", r"$\zeta_{\rm RT}$"), ("rv", "RV")]
+        self.buttons = []
+        for k, (key, lab) in enumerate(specs):
+            y = 0.90 - 0.05 * k
+            tb = TextBox(self.fig.add_axes([0.06, y, 0.07, 0.04]), lab, textalignment="center")
+            tb.on_submit(lambda text, key=key: self.on_text(key, text))
+            bm = Button(self.fig.add_axes([0.13, y, 0.03, 0.04]), "-")
+            bp = Button(self.fig.add_axes([0.16, y, 0.03, 0.04]), "+")
+            bm.on_clicked(lambda ev, key=key: self.on_step(key, -1))
+            bp.on_clicked(lambda ev, key=key: self.on_step(key, +1))
+            self.boxes[key] = tb
+            self.buttons += [bm, bp]
+
+        # left: veiling, one slider per band
+        self.veil_sliders = {}
+        y = 0.90 - 0.05 * len(specs) - 0.01
+        for i, band in enumerate(SA.veilingBands):
+            v = SA.veilingFac[i]
+            s = Slider(self.fig.add_axes([0.06, y, 0.10, 0.03]), r"$r_{\rm %s}$" % band,
+                       VEIL_RANGE[0], VEIL_RANGE[1], valinit=0. if np.isnan(v) else v)
+            s.on_changed(lambda val, i=i: self.on_veil(i, val))
+            self.veil_sliders[band] = s
+            y -= 0.04
+
+        # left: second temperature
+        t0 = SA._T if SA._T2 is None else SA._T2
+        self.s_T2 = Slider(self.fig.add_axes([0.06, y, 0.10, 0.03]), r"$T_{\rm eff,2}$",
+                           float(np.min(SA.teffs)), float(np.max(SA.teffs)), valinit=t0)
+        self.s_T2.on_changed(self.on_T2)
+        y -= 0.04
+        self.s_fill = Slider(self.fig.add_axes([0.06, y, 0.10, 0.03]), r"$f_{T_2}$",
+                             0., 1., valinit=float(SA.fillTeffs[1]))
+        self.s_fill.on_changed(self.on_fill)
+
+        # right: magnetic filling factors
+        self.ff_sliders = []
+        for i in range(1, len(SA.bs)):
+            s = Slider(self.fig.add_axes([0.86, 0.90 - 0.04 * (i - 1), 0.08, 0.03]),
+                       r"$f_{\rm %g\,kG}$" % SA.bs[i], 0., 1., valinit=float(SA.coeffs[i]))
+            s.on_changed(lambda val, i=i: self.on_ff(i, val))
+            self.ff_sliders.append(s)
+        yb = 0.90 - 0.04 * (len(SA.bs) - 1) - 0.03
+        self.txt_sum = self.fig.text(0.83, yb, "", fontsize=10, va="top")
+        self.txt_B = self.fig.text(0.83, yb - 0.05, "", fontsize=10, va="top")
+        self.txt_chi = self.fig.text(0.83, yb - 0.12, "", fontsize=9, va="top")
+
+        # navigation
+        for (x, lab, fn) in [(0.06, "Reset", self.on_reset), (0.13, "ReLim", self.on_relim)]:
+            b = Button(self.fig.add_axes([x, 0.02, 0.065, 0.04]), lab)
+            b.on_clicked(fn)
+            self.buttons.append(b)
+        for (x, lab, step) in [(0.86, "<<", -1), (0.92, ">>", +1)]:
+            b = Button(self.fig.add_axes([x, 0.02, 0.05, 0.04]), lab)
+            b.on_clicked(lambda ev, step=step: self.goto(self.region + step))
+            self.buttons.append(b)
+        self.fig.canvas.mpl_connect("key_press_event", self.on_key)
+
+    @staticmethod
+    def concat(arr):
+        """Regions joined with a NaN in between (no line drawn across regions)."""
+        out = []
+        for a in arr:
+            out.append(np.asarray(a, float))
+            out.append([np.nan])
+        return np.concatenate(out)
+
+    # ------------------------------------------------------------ callbacks
+    def set_param(self, key, val):
+        SA = self.SA
+        {"teff": SA.set_teff, "logg": SA.set_logg, "mh": SA.set_mh, "alpha": SA.set_alpha,
+         "vsini": SA.set_vsini, "vmac": SA.set_vmac, "rv": SA.set_rv}[key](val)
+
+    def get_param(self, key):
+        SA = self.SA
+        return {"teff": SA._T, "logg": SA._L, "mh": SA._M, "alpha": SA._A,
+                "vsini": SA.vsini, "vmac": SA.vmac, "rv": SA.rv}[key]
+
+    def on_text(self, key, text):
+        try:
+            val = float(text)
+        except ValueError:
+            print(f"Not a number: {text!r}")
+            self.replot()
+            return
+        self.set_param(key, val)
+        self.replot()
+
+    def on_step(self, key, sign):
+        self.set_param(key, self.get_param(key) + sign * STEPS[key])
+        self.replot()
+
+    def on_veil(self, i, val):
+        SA = self.SA
+        SA.veilingFac = np.array(SA.veilingFac, float)
+        SA.veilingFac[i] = val
+        SA.set_fitBands(SA.fitBands)
+        self.replot()
+
+    def on_T2(self, val):
+        self.SA.set_teff2(float(val))
+        self.replot()
+
+    def on_fill(self, val):
+        self.SA.update_fillTeffs(np.array([1. - val, val]))
+        self.replot()
+
+    def on_ff(self, i, val):
+        SA = self.SA
+        SA.coeffs = np.array(SA.coeffs, float)
+        SA.coeffs[i] = val
+        SA.coeffs[0] = max(0., 1. - np.sum(SA.coeffs[1:]))
+        self.replot()
+
+    def on_reset(self, event=None):
+        SA = self.SA
+        apply_state(SA, self.state0)
+        SA.set_teff2(self.T2_0)
+        SA.update_fillTeffs(np.array(self.fill0))
+        for i, s in enumerate(self.ff_sliders):
+            self.silent(s, SA.coeffs[i + 1])
+        for i, band in enumerate(SA.veilingBands):
+            v = SA.veilingFac[i]
+            self.silent(self.veil_sliders[band], 0. if np.isnan(v) else v)
+        self.silent(self.s_T2, SA._T if SA._T2 is None else SA._T2)
+        self.silent(self.s_fill, SA.fillTeffs[1])
+        self.replot(rescale=True)
+
+    def on_relim(self, event=None):
+        self.replot(rescale=True)
+
+    def on_key(self, event):
+        if event.key == "right":
+            self.goto(self.region + 1)
+        elif event.key == "left":
+            self.goto(self.region - 1)
+
+    def goto(self, r):
+        r = int(np.clip(r, 0, self.nreg - 1))
+        if r != self.region:
+            self.region = r
+            self.replot(rescale=True)
+
+    @staticmethod
+    def silent(widget, val):
+        """Set a widget value without triggering its callbacks."""
+        widget.eventson = False
+        widget.set_val(val)
+        widget.eventson = True
+
+    # ------------------------------------------------------------ drawing
+    def replot(self, rescale=False):
+        SA, r = self.SA, self.region
+        self.model = self.gen()
+        w = np.asarray(SA.obs_wvl[r], float)
+        d = np.asarray(SA.obs_flux[r], float)
+        m = self.model[r]
+        f = self.fitted[r]
+        self.l_all.set_data(w, d)
+        self.l_fit.set_data(w, np.where(f, d, np.nan))
+        self.l_mod.set_data(w, m)
+        self.r_all.set_data(w, d - m)
+        self.r_fit.set_data(w, np.where(f, d - m, np.nan))
+        self.l_best.set_data(*self.best_fit(w[0], w[-1]))
+
+        c2r = self.chi2_regions(self.model)
+        c2 = self.chi2_total(self.model)
+        self.ax.set_title(r"Region %d/%d  (%.2f-%.2f Å)   $\chi^2_r$ = %.3f"
+                          r"   [$\chi^2_r$/norm_factor = %.3f]"
+                          % (r + 1, self.nreg, w[0], w[-1], c2r[r], c2r[r] / self.normfac),
+                          fontsize=10, pad=38)
         if rescale:
-            ax.relim()
-            ax.autoscale()
-            ax2.relim()
-        ##
-        sumcoefffs = np.sum(SA.coeffs)
-        bf = np.sum(SA.coeffs*np.arange(0, 2*len(SA.coeffs), 2))
+            self.ax.set_xlim(w[0], w[-1])
+            ok = np.isfinite(d) | np.isfinite(m)
+            lo = np.nanmin(np.concatenate([d[ok], m[ok]]))
+            hi = np.nanmax(np.concatenate([d[ok], m[ok]]))
+            pad = 0.05 * (hi - lo) if hi > lo else 0.05
+            self.ax.set_ylim(lo - pad, hi + 3 * pad)
+            res = (d - m)[np.isfinite(d - m)]
+            a = np.max(np.abs(res)) if res.size else 0.04
+            self.ax2.set_ylim(-1.1 * a, 1.1 * a)
+        self.draw_vald(w[0], w[-1])
 
-        ## Update values:
-        text_asbox_teff.set_val("{:0.2f}".format(SA._T))
-        text_asbox_logg.set_val("{:0.2f}".format(SA._L))
-        text_asbox_mh.set_val("{:0.2f}".format(SA._M))
-        text_asbox_alpha.set_val("{:0.2f}".format(SA._A))
-        text_asbox_vsini.set_val("{:0.2f}".format(SA.vsini))
-        text_asbox_vmac.set_val("{:0.2f}".format(SA.vmac))
-        text_asbox_rv.set_val("{:0.2f}".format(SA.rv))
+        # values
+        for key, tb in self.boxes.items():
+            self.silent(tb, "%.2f" % self.get_param(key))
+        smag = float(np.sum(SA.coeffs[1:]))
+        self.txt_sum.set_text(r"$\sum f_{B>0}$ = %.3f" % smag)
+        self.txt_sum.set_color("red" if smag > 1. else "black")
+        self.txt_B.set_text(r"$\langle B\rangle$ = %.2f kG" % float(np.sum(SA.coeffs * SA.bs)))
+        self.txt_chi.set_text("all regions:\n" + r"$\chi^2_r$ = %.3f" % c2
+                              + "\n" + r"$\chi^2_r$/norm_factor = %.3f" % (c2 / self.normfac))
 
-        text_box.set_val("{:0.3f}".format(sumcoefffs))  # Trigger `submit` with the initial string.
-        text_box2.set_val("{:0.3f}".format(bf))  # Trigger `submit` with the initial string.
-        if sumcoefffs > 1.0:
-            text_box.text_disp.set_color('red')  # Trigger `submit` with the initial string.
-        else:
-            text_box.text_disp.set_color('black')  # Trigger `submit` with the initial string.
-        fig.canvas.draw_idle()
+        # figure 2
+        self.l21_mod.set_ydata(self.concat(self.model))
+        self.l22.set_ydata(c2r)
+        if self.span2 is not None:
+            self.span2.remove()
+        self.span2 = self.ax21.axvspan(w[0], w[-1], color="C1", alpha=0.2)
+        self.ax22.relim()
+        self.ax22.autoscale_view()
+        self.fig.canvas.draw_idle()
+        self.fig2.canvas.draw_idle()
 
-        _refwvls = []
-        _chi2s = []
-        for i in range(len(SA.obs_flux_tofit)):
-            ones = np.ones(SA.obs_flux_tofit[i].shape)
-            count = np.sum(ones[~np.isnan(SA.obs_flux_tofit[i])])
-            _refwvls.append(np.mean(SA.obs_wvl[i]))
-            _chi2s.append(np.nansum((SA.obs_flux_tofit[i]-newefit[i])/SA.obs_err[i])**2/count)
+    def best_fit(self, wlo, whi):
+        """Saved best fit (fit-data.fits) over [wlo, whi]."""
+        if self.fit_data is None:
+            return [], []
+        xs, ys = [], []
+        for wf, ff in zip(self.fit_data["wvl"], self.fit_data["fit"]):
+            sel = (wf >= wlo) & (wf <= whi)
+            if sel.any():
+                xs += [wf[sel], [np.nan]]
+                ys += [ff[sel], [np.nan]]
+        if not xs:
+            return [], []
+        return np.concatenate(xs), np.concatenate(ys)
 
-        dataline21_all.set_ydata(np.concatenate(SA.obs_flux))
-        dataline21.set_ydata(np.concatenate(SA.obs_flux_tofit))
-        modelline21.set_ydata(np.concatenate(newefit))
-        chi2line22.set_ydata(_chi2s)
-        ones = np.ones(SA.obs_flux_tofit.shape)
-        count = np.sum(ones[~np.isnan(SA.obs_flux_tofit)])
-
-        myerr = SA.obs_err[SA.IDXTOFIT] * np.sqrt(SA.normFactor)
-        _resup = (SA.obs_flux_tofit[SA.IDXTOFIT] - newefit[SA.IDXTOFIT])**2
-        _resdown = myerr**2
-        mychi2 = np.nansum(_resup/_resdown)
-        # ax22.set_title(round(mychi2/count))
-        ax22.set_title("{} {:0.0f}".format(round(mychi2/count), np.nansum(_chi2s)/len(_chi2s)/1000))
-
-        ax22.relim()
-        ax22.autoscale()
-        fig2.canvas.draw_idle()
-
-
-    ## This is ugly but this is a fix for when we don't provide enough filling factors.
-    inicoeffs = np.copy(SA.coeffs)
-    if len(inicoeffs)< 6:
-        while len(inicoeffs)<6:
-            inicoeffs = np.append(inicoeffs, 0)
-
-    # print(inicoeffs)
-
-    # The function to be called anytime a slider's value changes
-    ## PARAMETERS CONTROLLED BY A SINGLE VALUE 
-    def update_teff(__T):
-        SA._T = float(__T) 
-        replot()
-    def update_logg(__L):
-        SA._L = float(__L)
-        replot()
-    def update_mh(__M):
-        SA._M = float(__M)
-        replot()
-    def update_alpha(__A):
-        SA._A = float(__A)
-        replot()
-    def update_vsini(_vsini):
-        SA.vsini = float(_vsini)
-        replot()
-    def update_vmac(_vmac):
-        SA.vmac = float(_vmac)
-        replot()
-    def update_rv(_rv):
-        SA.rv = float(_rv)
-        replot()
-
-    def update_teff_increase(event):
-        SA._T+=5
-        replot()
-    def update_logg_increase(event):
-        SA._L+=0.05
-        replot()
-    def update_mh_increase(event):
-        SA._M+=0.05
-        replot()
-    def update_alpha_increase(event):
-        SA._A+=0.05
-        replot()
-    def update_vsini_increase(event):
-        SA.vsini+=0.05
-        replot()
-    def update_vmac_increase(event):
-        SA.vmac+=0.05
-        replot()
-    def update_rv_increase(event):
-        SA.rv+=0.05
-        replot()
-    # --
-    def update_teff_decrease(event):
-        SA._T-=5
-        replot()
-    def update_logg_decrease(event):
-        SA._L-=0.05
-        replot()
-    def update_mh_decrease(event):
-        SA._M-=0.05
-        replot()
-    def update_alpha_decrease(event):
-        SA._A-=0.05
-        replot()
-    def update_vsini_decrease(event):
-        SA.vsini-=0.05
-        replot()
-    def update_vmac_decrease(event):
-        SA.vmac-=0.05
-        replot()
-    def update_rv_decrease(event):
-        SA.rv-=0.1
-        replot()
-
-    ## MAGNETIC FIELD COEFFICIENTS (Right now assumes that they must be 2, 4, 6, 8 and 10 kG)
-    def update_coeff1(_coeff1):
-        SA.coeffs[1] = _coeff1
-        SA.coeffs[0] = 1 - np.sum(SA.coeffs[1:])
-        if SA.coeffs[0]<0: SA.coeffs[0] = 0
-        replot()
-    def update_coeff2(_coeff2):
-        SA.coeffs[2] = _coeff2
-        SA.coeffs[0] = 1 - np.sum(SA.coeffs[1:])
-        if SA.coeffs[0]<0: SA.coeffs[0] = 0
-        replot()
-    def update_coeff3(_coeff3):
-        SA.coeffs[3] = _coeff3
-        SA.coeffs[0] = 1 - np.sum(SA.coeffs[1:])
-        if SA.coeffs[0]<0: SA.coeffs[0] = 0
-        replot()
-    def update_coeff4(_coeff4):
-        SA.coeffs[4] = _coeff4
-        SA.coeffs[0] = 1 - np.sum(SA.coeffs[1:])
-        if SA.coeffs[0]<0: SA.coeffs[0] = 0
-        replot()
-    def update_coeff5(_coeff5):
-        SA.coeffs[5] = _coeff5
-        SA.coeffs[0] = 1 - np.sum(SA.coeffs[1:])
-        if SA.coeffs[0]<0: SA.coeffs[0] = 0
-        replot()
-
-    ## VEILING PARAMETERS (This is were gets tricky)
-    ## I will assume that we need values for YIJHKL
-    # global ii
-    jj = 0 ## the index in the veiling array
-    kk = 0
-    indices = {}
-    indices_fit = {}
-    for letter in ['I', 'Y', 'J', 'H', 'K', 'L']:
-        if letter in SA.veilingBands:
-            indices[letter] = jj
-            jj+=1
-        if letter in SA.fitBands:
-            indices_fit[letter] = kk
-            kk+=1   
+    def draw_vald(self, wlo, whi):
+        for a in self.vald_artists:
+            a.remove()
+        self.vald_artists = []
+        if self.vald is None:
+            return
+        w, dep, sp = self.vald
+        w = w * self.tls.doppler(self.SA.rv)            # shifted by the current RV
+        sel = (w >= wlo) & (w <= whi) & (dep >= self.vald_depth)
+        if not sel.any():
+            return
+        tr = self.ax.get_xaxis_transform()
+        for x in w[sel]:
+            self.vald_artists.append(self.ax.axvline(x, ymin=0.92, ymax=1.0, color="C2", lw=0.8))
+        order = np.argsort(dep[sel])[::-1][:VALD_NLABELS]
+        for x, s in zip(w[sel][order], sp[sel][order]):
+            self.vald_artists.append(self.ax.text(x, 1.0, s, transform=tr, rotation=90,
+                                                  fontsize=7, ha="center", va="bottom",
+                                                  color="C2", clip_on=False))
 
 
-    if 'I' in SA.veilingBands:
-        def update_veil0(_veil):
-            ii = indices['I']
-            SA.veilingFac[ii] = _veil
-            if 'I' in SA.fitBands:
-                kk = indices_fit['I']
-                SA.veilingFacToFit[kk] = _veil
-            replot()
-    if 'Y' in SA.veilingBands:
-        def update_veil1(_veil):
-            ii = indices['Y']
-            SA.veilingFac[ii] = _veil
-            if 'Y' in SA.fitBands:
-                kk = indices_fit['Y']
-                SA.veilingFacToFit[kk] = _veil
-            replot()
-    if 'J' in SA.veilingBands:
-        def update_veil2(_veil):
-            ii = indices['J']
-            SA.veilingFac[ii] = _veil
-            if 'J' in SA.fitBands:
-                kk = indices_fit['J']
-                SA.veilingFacToFit[kk] = _veil
-            replot()
-    if 'H' in SA.veilingBands:
-        def update_veil3(_veil):
-            ii = indices['H']
-            SA.veilingFac[ii] = _veil
-            if 'H' in SA.fitBands:
-                kk = indices_fit['H']
-                SA.veilingFacToFit[kk] = _veil
-            replot()
-    if 'K' in SA.veilingBands:
-        def update_veil4(_veil):
-            ii = indices['K']
-            SA.veilingFac[ii] = _veil
-            if 'K' in SA.fitBands:
-                kk = indices_fit['K']
-                SA.veilingFacToFit[kk] = _veil
-            replot()
-    if 'L' in SA.veilingBands:
-        def update_veil5(_veil):
-            ii = indices['L']
-            SA.veilingFac[ii] = _veil
-            if 'L' in SA.fitBands:
-                kk = indices_fit['L']
-                SA.veilingFacToFit[kk] = _veil
-            replot()
-
-    def update_regionplus():
-        SA.region = SA.region+1
-        replot(rescale=True)
-    def update_regionmoins():
-        SA.region = SA.region-1
-        replot(rescale=True)
-
-    def update_teff2(__T2):
-        SA._T2 = __T2 
-        replot()
-
-    def update_fillteffs(_fill1):
-        SA.fillTeffs[1] = _fill1
-        SA.fillTeffs[0] = 1 - SA.fillTeffs[1] 
-        replot()
-
-
-    # Create the figure and the line that we will manipulate
-    fig2, (ax21, ax22) = plt.subplots(2, 1, figsize=(2*6.4, 4.8), sharex=True)
-    _refwvls = []
-    _chi2s = []
-    for i in range(len(SA.obs_flux_tofit)):
-        ones = np.ones(SA.obs_flux_tofit[i].shape)
-        count = np.sum(ones[~np.isnan(SA.obs_flux_tofit[i])])
-        _refwvls.append(np.mean(SA.obs_wvl[i]))
-        _chi2s.append(np.nansum((SA.obs_flux_tofit[i]-fit[i])/SA.obs_err[i])**2/count)
-
-    dataline21_all, = ax21.plot(np.concatenate(SA.obs_wvl), 
-                                np.concatenate(SA.obs_flux), 
-                                '-', color='gray', lw=2)
-    dataline21, = ax21.plot(np.concatenate(SA.obs_wvl), 
-                            np.concatenate(SA.obs_flux_tofit), 
-                            '-', color='black', lw=2)
-    modelline21, = ax21.plot(np.concatenate(SA.obs_wvl), 
-                             np.concatenate(fit), color='red', lw=2)
-    ax22.plot(_refwvls, _chi2s, 'o', lw=2, color='gray')
-    chi2line22, = ax22.plot(_refwvls, _chi2s, 'o', lw=2)
-
-    ones = np.ones(SA.obs_flux_tofit.shape)
-    count = np.sum(ones[~np.isnan(SA.obs_flux_tofit)])
-
-    myerr = SA.obs_err[SA.IDXTOFIT] * np.sqrt(SA.normFactor)
-    _resup = (SA.obs_flux_tofit[SA.IDXTOFIT] - fit[SA.IDXTOFIT])**2
-    _resdown = myerr**2
-    mychi2 = np.nansum(_resup/_resdown)
-    ax22.set_title("{} {:0.2f}".format(round(mychi2/count), np.nansum(_chi2s)))
-
-    # Create the figure and the line that we will manipulate
-    fig, (ax, ax2) = plt.subplots(2, 1, figsize=(2*6.4, 4.8), sharex=True)
-    # -- plot the data
-    dataline,  = ax.plot(SA.obs_wvl[SA.region], SA.obs_flux[SA.region], lw=2)
-    line, = ax.plot(SA.obs_wvl[SA.region], fit[SA.region], lw=2)
-    ## Either we have the same number of regions or we don't...
-    dataline_fit_data, = ax.plot([],[], '--', lw=2)
-    for _i in range(len(fit_data['wvl'])):
-        if (fit_data['wvl'][_i][0]>=SA.obs_wvl[SA.region][0]) \
-            & (fit_data['wvl'][_i][-1]<=SA.obs_wvl[SA.region][-1]):
-            dataline_fit_data.set_xdata(fit_data['wvl'][_i])
-            dataline_fit_data.set_ydata(fit_data['fit'][_i])
-            break
-    # -- plot the residuals
-    resline_all,  = ax2.plot(SA.obs_wvl[SA.region], 
-                             SA.obs_flux[SA.region]-fit[SA.region], 
-                             color='gray', lw=2)
-    resline,  = ax2.plot(SA.obs_wvl[SA.region], 
-                         SA.obs_flux_tofit[SA.region]-fit[SA.region], lw=2)
-    ax2.set_ylim(-0.04, 0.04)
-
-    # #########################################################
-    # ## Add the regions from two line lists to compare them:
-    # linelist1 = '/Users/pcristofari/Applications/irap_tools/data/line_lists/new_final_list.txt'
-    # linelist2 = '/Users/pcristofari/Applications/irap_tools/data/line_lists/asap-list-filtered-2.txt'
-    # ## Read the data in the lists:
-    # f = open(linelist1, 'r')
-    # list1_windows = []
-    # for line in f.readlines():
-    #     if line.strip()[0]=='#': continue ## Comment
-    #     if line.strip()=='': continue ## Empty line
-    #     sl = line.split()
-    #     list1_windows.append([float(sl[1]), float(sl[2])])
-    # f.close()
-    # #
-    # f = open(linelist2, 'r')
-    # list2_windows = []
-    # for line in f.readlines():
-    #     if line.strip()[0]=='#': continue ## Comment
-    #     if line.strip()=='': continue ## Empty line
-    #     sl = line.split()
-    #     list2_windows.append([float(sl[1]), float(sl[2])])
-    # f.close()
-    # ## Plot the windows
-    # for i in range(len(list1_windows)):
-    #     ax.axvspan(list1_windows[i][0]*10, list1_windows[i][1]*10, facecolor='g', alpha=0.5)
-    # for i in range(len(list2_windows)):
-    #     ax.axvspan(list2_windows[i][0]*10, list2_windows[i][1]*10, facecolor='r', alpha=0.5)
-    # #########################################################
-
-    ## Plot the VALD lines
-    _idx = np.where((vald_data['wvl']>SA.obs_wvl[SA.region][0]) 
-                    & (vald_data['wvl']<SA.obs_wvl[SA.region][-1])
-                    & (vald_data['depth']>SA.depthThreshold))
-
-    SA.valdplots = []
-    SA.valdlabels = []
-    for i in range(len(vald_data['wvl'][_idx])):
-        vald_plot = ax.axvline(vald_data['wvl'][_idx][i])
-        _min_y, _max_y = ax.get_ylim()
-        vald_label = ax.text(vald_data['wvl'][_idx][i], _max_y, vald_data['elements'][_idx][i])
-        # vald_label.set_position((vald_data['wvl'][_idx][i], _max_y/2))
-        # vald_label.set_text('test')
-        SA.valdplots.append(vald_plot)
-        SA.valdlabels.append(vald_label)
-
-    ## Compute the chi2 for that specific region
-    ones = np.ones(SA.obs_flux_tofit[SA.region].shape)
-    count = np.sum(ones[~np.isnan(SA.obs_flux_tofit[SA.region])])
-    _chi2 = np.nansum((SA.obs_flux_tofit[SA.region]-fit[SA.region])/SA.obs_err[SA.region])**2/count
-    ax.set_title(r"$\chi^2_r=$ {:0.4f}".format(_chi2))
-
-    # adjust the main plot to make room for the sliders
-    fig.subplots_adjust(left=0.20, bottom=0.05, right=0.85)
-
-    teff_valinit=SA._T
-    ypos = 0.95
-    xpos = 0.05
-    text_asbox_teff = TextBox(fig.add_axes([xpos, ypos, 0.06, 0.04]), 
-                              r"$T_{\rm eff}$", 
-                              textalignment="center")
-    text_asbox_teff.set_val("{:0.2f}".format(SA._T))
-    text_asbox_teff.on_submit(update_teff)
-    teff_decrease = Button(fig.add_axes([xpos+0.06, ypos, 0.03, 0.04]), 
-                              '-', hovercolor='0.975')
-    teff_decrease.on_clicked(update_teff_decrease)
-    teff_increase = Button(fig.add_axes([xpos+0.06+0.03, ypos, 0.03, 0.04]), 
-                              '+', hovercolor='0.975')
-    teff_increase.on_clicked(update_teff_increase)
-    #
-    logg_valinit=SA._L
-    ypos = 0.90
-    xpos = 0.05
-    text_asbox_logg = TextBox(fig.add_axes([xpos, ypos, 0.06, 0.04]), 
-                              r"$\log{g}$", 
-                              textalignment="center")
-    text_asbox_logg.set_val("{:0.2f}".format(SA._L))
-    text_asbox_logg.on_submit(update_logg)
-    logg_decrease = Button(fig.add_axes([xpos+0.06, ypos, 0.03, 0.04]), 
-                              '-', hovercolor='0.975')
-    logg_decrease.on_clicked(update_logg_decrease)
-    logg_increase = Button(fig.add_axes([xpos+0.06+0.03, ypos, 0.03, 0.04]), 
-                              '+', hovercolor='0.975')
-    logg_increase.on_clicked(update_logg_increase)
-    #
-    mh_valinit=SA._M
-    ypos = 0.85
-    xpos = 0.05
-    text_asbox_mh = TextBox(fig.add_axes([xpos, ypos, 0.06, 0.04]), 
-                              r"$\rm [M/H]$", 
-                              textalignment="center")
-    text_asbox_mh.set_val("{:0.2f}".format(SA._M))
-    text_asbox_mh.on_submit(update_mh)
-    mh_decrease = Button(fig.add_axes([xpos+0.06, ypos, 0.03, 0.04]), 
-                              '-', hovercolor='0.975')
-    mh_decrease.on_clicked(update_mh_decrease)
-    mh_increase = Button(fig.add_axes([xpos+0.06+0.03, ypos, 0.03, 0.04]), 
-                              '+', hovercolor='0.975')
-    mh_increase.on_clicked(update_mh_increase)
-    #
-    alpha_valinit=SA._A
-    ypos = 0.80
-    xpos = 0.05
-    text_asbox_alpha = TextBox(fig.add_axes([xpos, ypos, 0.06, 0.04]), 
-                              r"$\rm [\alpha/Fe]$", 
-                              textalignment="center")
-    text_asbox_alpha.set_val("{:0.2f}".format(SA._A))
-    text_asbox_alpha.on_submit(update_alpha)
-    alpha_decrease = Button(fig.add_axes([xpos+0.06, ypos, 0.03, 0.04]), 
-                              '-', hovercolor='0.975')
-    alpha_decrease.on_clicked(update_alpha_decrease)
-    alpha_increase = Button(fig.add_axes([xpos+0.06+0.03, ypos, 0.03, 0.04]), 
-                              '+', hovercolor='0.975')
-    alpha_increase.on_clicked(update_alpha_increase)
-    #
-    vsini_valinit=SA.vsini
-    ypos = 0.75
-    # xpos = 0.05
-    text_asbox_vsini = TextBox(fig.add_axes([xpos, ypos, 0.06, 0.04]), 
-                              r"$v\sin{i}$", 
-                              textalignment="center")
-    text_asbox_vsini.set_val("{:0.2f}".format(SA.vsini))
-    text_asbox_vsini.on_submit(update_vsini)
-    vsini_decrease = Button(fig.add_axes([xpos+0.06, ypos, 0.03, 0.04]), 
-                              '-', hovercolor='0.975')
-    vsini_decrease.on_clicked(update_vsini_decrease)
-    vsini_increase = Button(fig.add_axes([xpos+0.06+0.03, ypos, 0.03, 0.04]), 
-                              '+', hovercolor='0.975')
-    vsini_increase.on_clicked(update_vsini_increase)
-    #
-    vmac_valinit=SA.vmac
-    ypos = 0.70
-    text_asbox_vmac = TextBox(fig.add_axes([xpos, ypos, 0.06, 0.04]), 
-                              r"$\zeta_{\rm RT}$", 
-                              textalignment="center")
-    text_asbox_vmac.set_val("{:0.2f}".format(SA.vmac))
-    text_asbox_vmac.on_submit(update_vmac)
-    vmac_decrease = Button(fig.add_axes([xpos+0.06, ypos, 0.03, 0.04]), 
-                              '-', hovercolor='0.975')
-    vmac_decrease.on_clicked(update_vmac_decrease)
-    vmac_increase = Button(fig.add_axes([xpos+0.06+0.03, ypos, 0.03, 0.04]), 
-                              '+', hovercolor='0.975')
-    vmac_increase.on_clicked(update_vmac_increase)
-    #
-    rv_valinit=SA.rv
-    ypos = 0.65
-    text_asbox_rv = TextBox(fig.add_axes([xpos, ypos, 0.06, 0.04]), 
-                              r"$RV$", 
-                              textalignment="center")
-    text_asbox_rv.set_val("{:0.2f}".format(SA.rv))
-    text_asbox_rv.on_submit(update_rv)
-    rv_decrease = Button(fig.add_axes([xpos+0.06, ypos, 0.03, 0.04]), 
-                              '-', hovercolor='0.975')
-    rv_decrease.on_clicked(update_rv_decrease)
-    rv_increase = Button(fig.add_axes([xpos+0.06+0.03, ypos, 0.03, 0.04]), 
-                              '+', hovercolor='0.975')
-    rv_increase.on_clicked(update_rv_increase)
-
-    # Make a horizontal slider to control the frequency.
-    # axteff = fig.add_axes([0.25, 0.25, 0.65, 0.03])
-    # teff_slider = Slider(
-    #     ax=axteff,
-    #     label='Teff [K]',
-    #     valmin=SA.teffs[0],
-    #     valmax=SA.teffs[-1],
-    #     valinit=SA._T,
-    # )
-
-    # # Make a horizontal slider to control the frequency.
-    # axlogg = fig.add_axes([0.25, 0.22, 0.65, 0.03])
-    # logg_slider = Slider(
-    #     ax=axlogg,
-    #     label='log(g) [dex]',
-    #     valmin=SA.loggs[0],
-    #     valmax=SA.loggs[-1],
-    #     valinit=SA._L,
-    # )
-    # # Make a horizontal slider to control the frequency.
-    # axmh = fig.add_axes([0.25, 0.18, 0.65, 0.03])
-    # mh_slider = Slider(
-    #     ax=axmh,
-    #     label='[M/H] [dex]',
-    #     valmin=SA.mhs[0],
-    #     valmax=SA.mhs[-1],
-    #     valinit=SA._M,
-    # )
-    # # Make a horizontal slider to control the frequency.
-    # axalpha = fig.add_axes([0.25, 0.14, 0.65, 0.03])
-    # alpha_slider = Slider(
-    #     ax=axalpha,
-    #     label=r'[$\alpha$/H] [dex]',
-    #     valmin=SA.alphas[0],
-    #     valmax=SA.alphas[-1],
-    #     valinit=SA._A,
-    # )
-    # # Make a horizontal slider to control the frequency.
-    # axvsini = fig.add_axes([0.25, 0.10, 0.65, 0.03])
-    # vsini_slider = Slider(
-    #     ax=axvsini,
-    #     label='vsini [km/s]',
-    #     valmin=0,
-    #     valmax=50,
-    #     valinit=SA.vsini,
-    # )
-    # # Make a horizontal slider to control the frequency.
-    # axvmac = fig.add_axes([0.25, 0.06, 0.65, 0.03])
-    # vmac_slider = Slider(
-    #     ax=axvmac,
-    #     label=r'$\zeta_{\rm RT}$ [km/s]',
-    #     valmin=0,
-    #     valmax=20,
-    #     valinit=SA.vmac,
-    # )
-    # # Make a horizontal slider to control the frequency.
-    # axrv = fig.add_axes([0.25, 0.02, 0.65, 0.03])
-    # rv_slider = Slider(
-    #     ax=axrv,
-    #     label=r'RV [km/s]',
-    #     valmin=-10,
-    #     valmax=10,
-    #     valinit=SA.rv,
-    # )
-    #####
-    ##### THIS FOR THE COEFFICIENTS (magnetic)
-    width_slider = 0.08
-    axcoeff1 = fig.add_axes([0.85, 0.90, width_slider, 0.03])
-    coeff1_slider = Slider(
-        ax=axcoeff1,
-        label=r'$f_{\rm 2\,kG}$ [km/s]',
-        valmin=0,
-        valmax=1,
-        valinit=inicoeffs[1],
-    )
-    axcoeff2 = fig.add_axes([0.85, 0.86, width_slider, 0.03])
-    coeff2_slider = Slider(
-        ax=axcoeff2,
-        label=r'$f_{\rm 4\,kG}$ [km/s]',
-        valmin=0,
-        valmax=1,
-        valinit=inicoeffs[2],
-    )
-    axcoeff3 = fig.add_axes([0.85, 0.82, width_slider, 0.03])
-    coeff3_slider = Slider(
-        ax=axcoeff3,
-        label=r'$f_{\rm 6\,kG}$ [km/s]',
-        valmin=0,
-        valmax=1,
-        valinit=inicoeffs[3],
-    )
-    axcoeff4 = fig.add_axes([0.85, 0.78, width_slider, 0.03])
-    coeff4_slider = Slider(
-        ax=axcoeff4,
-        label=r'$f_{\rm 8\,kG}$ [km/s]',
-        valmin=0,
-        valmax=1,
-        valinit=inicoeffs[4],
-    )
-    axcoeff5 = fig.add_axes([0.85, 0.74, width_slider, 0.03])
-    coeff5_slider = Slider(
-        ax=axcoeff5,
-        label=r'$f_{\rm 10\,kG}$ [km/s]',
-        valmin=0,
-        valmax=1,
-        valinit=inicoeffs[5],
-    )
-    ##################################################
-    #####
-    ##### This for the veiling
-    ii=0
-    if 'I' in SA.veilingBands:
-        if np.isnan(SA.veilingFac[ii]):
-            default = 0
-        else:
-            default = SA.veilingFac[ii]
-        axveil0 = fig.add_axes([0.05, 0.56, 0.10, 0.03])
-        veil0_slider = Slider(
-            ax=axveil0,
-            label=r'$r$  ',
-            valmin=-4,
-            valmax=5,
-            valinit=default,
-        )
-        ii+=1
-    if 'Y' in SA.veilingBands:
-        if np.isnan(SA.veilingFac[ii]):
-            default = 0
-        else:
-            default = SA.veilingFac[ii]
-        axveil1 = fig.add_axes([0.05, 0.52, 0.10, 0.03])
-        veil1_slider = Slider(
-            ax=axveil1,
-            label=r'$r_{\rm Y}$  ',
-            valmin=-4,
-            valmax=4,
-            valinit=default,
-        )
-        ii+=1
-        print(ii)
-    if 'J' in SA.veilingBands:
-        if np.isnan(SA.veilingFac[ii]):
-            default = 0
-        else:
-            default = SA.veilingFac[ii]
-
-        axveil2 = fig.add_axes([0.05, 0.48, 0.10, 0.03])
-        veil2_slider = Slider(
-            ax=axveil2,
-            label=r'$r_{\rm J}$  ',
-            valmin=-4,
-            valmax=4,
-            valinit=default,
-        )
-        ii+=1
-    if 'H' in SA.veilingBands:
-        if np.isnan(SA.veilingFac[ii]):
-            default = 0
-        else:
-            default = SA.veilingFac[ii]
-        axveil3 = fig.add_axes([0.05, 0.44, 0.10, 0.03])
-        veil3_slider = Slider(
-            ax=axveil3,
-            label=r'$r_{\rm H}$  ',
-            valmin=-4,
-            valmax=4,
-            valinit=default,
-        )
-        ii+=1
-    if 'K' in SA.veilingBands:
-        if np.isnan(SA.veilingFac[ii]):
-            default = 0
-        else:
-            default = SA.veilingFac[ii]
-        axveil4 = fig.add_axes([0.05, 0.40, 0.10, 0.03])
-        veil4_slider = Slider(
-            ax=axveil4,
-            label=r'$r_{\rm K}$  ',
-            valmin=-4,
-            valmax=4,
-            valinit=default,
-        )
-        ii+=1
-    if 'L' in SA.veilingBands:
-        if np.isnan(SA.veilingFac[ii]):
-            default = 0
-        else:
-            default = SA.veilingFac[ii]
-        axveil5 = fig.add_axes([0.05, 0.36, 0.10, 0.03])
-        veil5_slider = Slider(
-            ax=axveil5,
-            label=r'$r$  ',
-            valmin=-4,
-            valmax=4,
-            valinit=default,
-        )
-        ii+=1
-
-    ## Now a second temperature
-    axteff2 = fig.add_axes([0.05, 0.32, 0.10, 0.03])
-    teff2_slider = Slider(
-        ax=axteff2,
-        label=r'$T_{\rm eff, 2}$',
-        valmin=3000,
-        valmax=4200,
-        valinit=SA._T2,
-    )
-
-    ## Now a second temperature
-    axfillteffs = fig.add_axes([0.05, 0.28, 0.10, 0.03])
-    fillteffs_slider = Slider(
-        ax=axfillteffs,
-        label=r'fill Teffs',
-        valmin=0,
-        valmax=1,
-        valinit=SA.fillTeffs[1],
-    )
-
-
-    # axbox = fig.add_axes([0.1, 0.60, 0.05, 0.075])
-    # text_box = TextBox(axbox, r"$\sum{f_i}$", textalignment="center")
-    # text_box.set_val("{}".format(np.sum(SA.coeffs)))  
-
-    axbox = fig.add_axes([0.85, 0.64, 0.05, 0.075])
-    text_box = TextBox(axbox, r"$\sum{f_i}$", textalignment="center")
-    text_box.set_val("{:0.3f}".format(np.sum(SA.coeffs)))
-    axbox2 = fig.add_axes([0.97, 0.64, 0.05, 0.075])
-    text_box2 = TextBox(axbox2, r"$\langle B\rangle$", textalignment="center")
-    text_box2.set_val("{:0.2f}".format(
-        np.sum(SA.coeffs*np.arange(0, 2*len(SA.coeffs), 2))))
-
-    # register the update function with each slider
-    # teff_slider.on_changed(update_teff)
-    # logg_slider.on_changed(update_logg)
-    # mh_slider.on_changed(update_mh)
-    # alpha_slider.on_changed(update_alpha)
-    # vsini_slider.on_changed(update_vsini)
-    # vmac_slider.on_changed(update_vmac)
-    # rv_slider.on_changed(update_rv)
-    coeff1_slider.on_changed(update_coeff1)
-    coeff2_slider.on_changed(update_coeff2)
-    coeff3_slider.on_changed(update_coeff3)
-    coeff4_slider.on_changed(update_coeff4)
-    coeff5_slider.on_changed(update_coeff5)
-
-    if 'I' in SA.veilingBands:
-        veil0_slider.on_changed(update_veil0)
-    if 'Y' in SA.veilingBands:
-        veil1_slider.on_changed(update_veil1)
-    if 'J' in SA.veilingBands:
-        veil2_slider.on_changed(update_veil2)
-    if 'H' in SA.veilingBands:
-        veil3_slider.on_changed(update_veil3)
-    if 'K' in SA.veilingBands:
-        veil4_slider.on_changed(update_veil4)
-    if 'L' in SA.veilingBands:
-        veil5_slider.on_changed(update_veil5)
-    #
-    teff2_slider.on_changed(update_teff2)
-    fillteffs_slider.on_changed(update_fillteffs)
-
-    # Create a `matplotlib.widgets.Button` to reset the sliders to initial values.
-    resetax = fig.add_axes([0.05, 0.055, 0.1, 0.04])
-    button = Button(resetax, 'Reset', hovercolor='0.975')
-    relimax = fig.add_axes([0.05, 0.155, 0.1, 0.04])
-    relimbutton = Button(relimax, 'ReLim', hovercolor='0.975')
-    nextregion_pos = fig.add_axes([0.10, 0.015, 0.05, 0.04])
-    nextregionbutton = Button(nextregion_pos, '>>', hovercolor='0.975')
-    prevregion_pos = fig.add_axes([0.05, 0.015, 0.05, 0.04])
-    prevregionbutton = Button(prevregion_pos, '<<', hovercolor='0.975')
-
-    def reset(event):
-        # teff_slider.reset()
-        # logg_slider.reset()
-        # mh_slider.reset()
-        # vsini_slider.reset()
-        # vmac_slider.reset()
-        # rv_slider.reset()
-        coeff1_slider.reset()
-        coeff2_slider.reset()
-        coeff3_slider.reset()
-        coeff4_slider.reset()
-        coeff5_slider.reset()
-        veil0_slider.reset()
-        veil1_slider.reset()
-        veil2_slider.reset()
-        veil3_slider.reset()
-        veil4_slider.reset()
-        veil5_slider.reset()
-    def relim(event):
-        replot(rescale=True)
-    def nextregion(event):
-        update_regionplus()
-    def prevregion(event):
-        update_regionmoins()
-
-
-    button.on_clicked(reset)
-    relimbutton.on_clicked(relim)
-    nextregionbutton.on_clicked(nextregion)
-    prevregionbutton.on_clicked(prevregion)
-
-    # plt.show(block=False)
-
+def main():
+    args = parse_args()
+    SA, res, fit_data = load_run(args.outdir, args.grid, args.data)
+    vald = None
+    if not args.no_vald:
+        wv = np.concatenate([np.asarray(x, float) for x in SA.obs_wvl])
+        vald = load_vald(args.vald, np.nanmin(wv), np.nanmax(wv), res["teff"])
+    Viewer(SA, res, fit_data, vald, args.vald_depth)
+    import matplotlib.pyplot as plt
     plt.show()
 
 
-    from IPython import embed
-    embed()
-    exit()
-    
+if __name__ == "__main__":
+    main()
