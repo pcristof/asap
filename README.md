@@ -13,7 +13,9 @@ Some versions of this package were also used in:
 ##### Thanks to contributors:
 - Dion Cobelens (Leiden Unversity)
 
-## Notes regarding version 0.2
+## Notes regarding version 0.3
+v0.3 brings revised jackknife method to provide inflation factors that can help provide more conservative error bras. Two-temperature model now uses a black-body for each temperature.
+- Since version 0.2:
 Several improvements regarding accuracy and efficiency are brought in version 0.2. Most notably, this version now relies on Cython compiled functions for more efficiency. This version also provides a new refurbushed results.txt file, with clear type and labels, which makes it much easier with a simple function. Detailed documentation to follow.
 
 
