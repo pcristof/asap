@@ -218,6 +218,14 @@ def adjust_errors_from_file(filename, p=0):
         k = brentq(lambda k: chi2(k) - target, 0.0, 1e6)
     return np.sqrt(sig2 + k * sys2), idx
 
+def plkrat(wl, T, T2):
+    '''Ratio bewteen the Planck functions for two temperatures
+    Credits : J.-F. Donati'''
+    cc = 1.43877e8
+    e1 = np.exp(cc/wl/T) 
+    e2 = np.exp(cc/wl/T2) 
+    return (e1-1.0) / (e2-1.0) 
+
 class SpectralAnalysis:
     '''SpectralAnalysis class to perform MCMC analysis of a SPIRou spectrum.
     The class allows to check for the process self consistence (e.g. check
@@ -997,6 +1005,9 @@ class SpectralAnalysis:
         for ip, param in enumerate(self.PARAMS_FIT):
             PARAMS[param] = mcmcs[ip]
             PARAMS['e_'+param] = emcmcs[ip]
+        if 'fillteff_1' in self.PARAMS_FIT:                      # NEW
+            PARAMS['fillteff_0'] = 1 - PARAMS['fillteff_1']      # NEW
+            PARAMS['e_fillteff_0'] = PARAMS['e_fillteff_1']      # NEW
         return PARAMS
 
     def set_PARAMS(self, mcmcs, emcmcs):
@@ -1332,7 +1343,11 @@ class SpectralAnalysis:
         if 'vb' not in res:
             raise Exception('vb missing from results file (written before vb was saved)')
         self.set_vb(res['vb'])
-        ## Veiling (teff2 not handled)
+        ## Second temperature (0 = not used; absent in old files)
+        if res.get('teff2', 0.0) > 0:
+            self.set_teff2(res['teff2'])
+            self.update_fillTeffs(np.array([1-res['fillteff_1'], res['fillteff_1']]))
+        ##
         self.set_veilingBands(res['veiling_bands'])
         self.set_veilingFac(np.asarray(res['veiling']))
         self.set_fitVeiling(res['input_fitVeiling'] == 'True')
@@ -1363,6 +1378,7 @@ class SpectralAnalysis:
         self.set_fitFields(res['input_fitFields'] == 'True')
         self.set_fitrv(res['input_fitRV'] == 'True')
         self.set_fitTeff(res['input_fitTeff'] == 'True')
+        self.set_fitTeff2(res.get('input_fitTeff2', 'False') == 'True')
         self.set_fitLogg(res['input_fitLogg'] == 'True')
         self.set_fitMh(res['input_fitMh'] == 'True')
         self.set_fitAlpha(res['input_fitAlpha'] == 'True')
@@ -2990,8 +3006,18 @@ class SpectralAnalysis:
                 tosum = [np.exp(coeffs[i]) * _Bspec[i] for i in range(len(coeffs))]
             else:
                 tosum = [coeffs[i] * _Bspec[i] for i in range(len(coeffs))]
+            ## Compute the faction of 
             mergedspec2 = np.sum(tosum, axis=0) ## non-broad non-adj magnetic model
-            mergedspec = fillTeffs[0]*mergedspec + fillTeffs[1]*mergedspec2
+            ## Use the plank function ratio to weight the two contributions
+            fac = plkrat(nwvls,T,T2)
+            ## Apply the weight to the second temperature component:
+            mergedspec = fillTeffs[0]*mergedspec + fillTeffs[1]*mergedspec2*fac
+            ## !! Renormalize the spectra, we currently have fillTeffs[0] + fillTeffs[1] * fac != 1.
+            ## We are working with normalized spectra so that the "merged spectrum" is:
+            ## [ a*S1*Plk1 + (1-a)*S2*Plk2 ] / [ a*Plk1 + (1-a)*Plk2 ]
+            ## If we introduce Rplk = Plk2/Plk1, this can be rearanged so that:
+            ## [ a*S1 + (1-a)*S2*Rplk ] / [ a + (1-a)*Rplk ]
+            mergedspec /= (fillTeffs[0]+fillTeffs[1]*fac)
         # from IPython import embed; embed();exit()
 
         nwvls_shift = nwvls * dopshift
@@ -4356,8 +4382,10 @@ class SpectralAnalysis:
         ## The order for parameters are [bi, bi+1, ..., Teff, Teff2, logg, mg, alpha, ]
         if self.fitTeff:
             w[nbOfFields-1] = 5
-        if self.fitTeff2: 
-            w[-3] = 5 ## The fillTeffs are the last two
+        if self.fitTeff2:
+            ## Without this student likelihood with Teff2 would be messed up.
+            iT2 = -3 if self.fit_student_nu else -2   # teff2 sits before f2 (and before nu if fitted)
+            w[iT2] = 5
         # ## Try a larger set of priors for the magnetic field
         # w[:nbOfFields-1] = w[:nbOfFields-1]*0 + 0.1
         # if expmode: w = np.log(w)
@@ -5245,6 +5273,7 @@ class SpectralAnalysis:
                         'str:input_veilingBands',
                         'arr:input_veilingFac',
                         'str:input_fitTeff',
+                        'str:input_fitTeff2',
                         'str:input_fitLogg',
                         'str:input_fitMh',
                         'str:input_fitAlpha',
@@ -5282,6 +5311,11 @@ class SpectralAnalysis:
                         'sep:#',
                         ]
 
+        ## Add the second temperature and it's filling factor to
+        ## The results file.
+        pos = resfile_keys.index('flt:student_t_dof') + 1
+        resfile_keys[pos:pos] = ['flt:teff2', 'flt:fillteff_1']
+
         jack = getattr(self, 'jack_inflation', None)
         fitted = list(self.PARAMS_FIT)
         if self.fitFields and len(self.bs) > 1:
@@ -5296,6 +5330,16 @@ class SpectralAnalysis:
         ## This is a temporary fix, not ideal, and should be changed in the
         ## future
         corresponding_keys = {'afe': 'alpha'}
+        ## Second temperature: 0 means not used
+        if (self._T2 is None) and (not self.fitTeff2):
+            resdict['teff2'] = 0.0;      resdict['e_teff2'] = 0.0
+            resdict['fillteff_1'] = 0.0; resdict['e_fillteff_1'] = 0.0
+        else:  ## fixed teff2 without MCMC: values not in resdict yet
+            if resdict.get('teff2') is None:
+                resdict['teff2'] = self._T2;  resdict['e_teff2'] = 0.0
+            if 'fillteff_1' not in resdict:
+                resdict['fillteff_1'] = self.fillTeffs[1]; resdict['e_fillteff_1'] = 0.0
+        ##
         for key in resfile_keys:
             _type, _var = key.split(':')
             if _var not in resdict.keys(): 
@@ -5332,6 +5376,7 @@ class SpectralAnalysis:
                     resdict['veiling_bands']=self.veilingBands
                 elif _var=='lnlike_mode':
                     resdict['lnlike_mode']=self.lnlike_mode
+
 
         self.floatResultsPrecision = 4
         RP = self.floatResultsPrecision ## results precision
@@ -5372,6 +5417,7 @@ class SpectralAnalysis:
         resdict['input_veilingBands'] = self.veilingBands
         resdict['input_veilingFac'] = self.veilingFac
         resdict['input_fitTeff'] = self.fitTeff
+        resdict['input_fitTeff2'] = self.fitTeff2
         resdict['input_fitLogg'] = self.fitLogg
         resdict['input_fitMh'] = self.fitMh
         resdict['input_fitAlpha'] = self.fitAlpha
@@ -6187,6 +6233,7 @@ class SpectralAnalysis:
                         'str:input_veilingBands',
                         'arr:input_veilingFac',
                         'str:input_fitTeff',
+                        'str:input_fitTeff2',
                         'str:input_fitLogg',
                         'str:input_fitMh',
                         'str:input_fitAlpha',
@@ -6276,6 +6323,7 @@ class SpectralAnalysis:
         resdict['input_veilingBands'] = self.veilingBands
         resdict['input_veilingFac'] = self.veilingFac
         resdict['input_fitTeff'] = self.fitTeff
+        resdict['input_fitTeff2'] = self.fitTeff2
         resdict['input_fitLogg'] = self.fitLogg
         resdict['input_fitMh'] = self.fitMh
         resdict['input_fitAlpha'] = self.fitAlpha
